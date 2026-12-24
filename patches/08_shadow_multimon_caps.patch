@@ -1,0 +1,39 @@
+diff --git a/server/shadow/Mac/mac_shadow.c b/b/server/shadow/Mac/mac_shadow.c
+index 83a78aa..974ba7a 100644
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
+@@ -1809,7 +1809,16 @@ static int mac_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
+ 	CGDirectDisplayID ids[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
+ 	CGRect bounds[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
+ 
+-	const UINT32 count = mac_shadow_list_displays(subsystem->monitors, ids, bounds, ARRAYSIZE(ids));
++	UINT32 count = mac_shadow_list_displays(subsystem->monitors, ids, bounds, ARRAYSIZE(ids));
++	for (int attempt = 0; (count == 0) && (attempt < 3); attempt++)
++	{
++		IOPMAssertionID activity = kIOPMNullAssertionID;
++		if (IOPMAssertionDeclareUserActivity(CFSTR("FreeRDP shadow server: wake display"),
++		                                     kIOPMUserActiveRemote, &activity) == kIOReturnSuccess)
++			(void)IOPMAssertionRelease(activity);
++		Sleep(500);
++		count = mac_shadow_list_displays(subsystem->monitors, ids, bounds, ARRAYSIZE(ids));
++	}
+ 	if (count == 0)
+ 	{
+ 		WLog_ERR(TAG, "no display found");
+diff --git a/server/shadow/shadow_client.c b/b/server/shadow/shadow_client.c
+index 85dd301..f796334 100644
+--- a/server/shadow/shadow_client.c
++++ b/server/shadow/shadow_client.c
+@@ -3553,6 +3553,12 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
+ 	WINPR_ASSERT(rc);
+ 	rc = freerdp_settings_set_bool(settings, FreeRDP_SupportMonitorLayoutPdu, TRUE);
+ 	WINPR_ASSERT(rc);
++	/* Ensure MonitorDefArray holds up to 16 monitors so gcc_read_client_monitor_data does not clamp. */
++	if (freerdp_settings_get_uint32(settings, FreeRDP_MonitorDefArraySize) < 16)
++	{
++		rc = freerdp_settings_set_pointer_len(settings, FreeRDP_MonitorDefArray, nullptr, 16);
++		WINPR_ASSERT(rc);
++	}
+ 
+ 	client->soundThread = CreateThread(nullptr, 0, shadow_client_sound_thread, client, 0, nullptr);
+ 	if (!client->soundThread)

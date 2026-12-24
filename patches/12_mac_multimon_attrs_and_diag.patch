@@ -1,0 +1,58 @@
+diff --git a/server/shadow/Mac/mac_shadow.c b/b/server/shadow/Mac/mac_shadow.c
+index 4569b7d..26f88cd 100644
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
+@@ -1452,6 +1452,12 @@ static void mac_shadow_sync_server_monitors(rdpShadowSubsystem* subsystem)
+ 		monArray[i].width = m->right - m->left + 1;
+ 		monArray[i].height = m->bottom - m->top + 1;
+ 		monArray[i].is_primary = ((m->flags & MONITOR_PRIMARY) != 0);
++		monArray[i].orig_screen = i;
++		monArray[i].attributes.physicalWidth = (UINT32)monArray[i].width;
++		monArray[i].attributes.physicalHeight = (UINT32)monArray[i].height;
++		monArray[i].attributes.orientation = ORIENTATION_LANDSCAPE;
++		monArray[i].attributes.desktopScaleFactor = 100;
++		monArray[i].attributes.deviceScaleFactor = 100;
+ 		if (monArray[i].is_primary)
+ 			hasPrimary = TRUE;
+ 	}
+@@ -2132,8 +2138,19 @@ static BOOL mac_shadow_adjust_monitors(rdpShadowSubsystem* subsystem, rdpShadowC
+ 
+ 	RdpMonitorSpec specs[RDP_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
+ 	const UINT32 specCount = mac_dynlayout_extract(client, specs, RDP_MAX_MONITORS);
+-	WLog_WARN(TAG, "adjust_monitors: client requested %" PRIu32 " monitors (current %" PRIu32 ")",
++	WLog_WARN(TAG,
++	          "adjust_monitors: client desktop=%" PRIu32 "x%" PRIu32 " useMultimon=%d monCount=%" PRIu32
++	          " extracted=%" PRIu32 " current=%" PRIu32,
++	          freerdp_settings_get_uint32(client->context.settings, FreeRDP_DesktopWidth),
++	          freerdp_settings_get_uint32(client->context.settings, FreeRDP_DesktopHeight),
++	          freerdp_settings_get_bool(client->context.settings, FreeRDP_UseMultimon) ? 1 : 0,
++	          freerdp_settings_get_uint32(client->context.settings, FreeRDP_MonitorCount),
+ 	          specCount, subsystem->numMonitors);
++	for (UINT32 i = 0; i < specCount; i++)
++	{
++		WLog_WARN(TAG, "  client spec[%" PRIu32 "]: x=%" PRId32 " y=%" PRId32 " w=%" PRIu32 " h=%" PRIu32 " primary=%d",
++		          i, specs[i].x, specs[i].y, specs[i].width, specs[i].height, specs[i].primary ? 1 : 0);
++	}
+ 	if ((specCount > 1) &&
+ 	    !mac_dynlayout_matches(specs, specCount, subsystem->monitors, subsystem->numMonitors))
+ 	{
+diff --git a/server/shadow/shadow_client.c b/b/server/shadow/shadow_client.c
+index 531679b..278a320 100644
+--- a/server/shadow/shadow_client.c
++++ b/server/shadow/shadow_client.c
+@@ -243,6 +243,15 @@ static inline BOOL shadow_client_rdpgfx_reset_graphic(rdpShadowClient* client)
+ 	pdu.height = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+ 	pdu.monitorCount = count;
+ 	pdu.monitorDefArray = monitors;
++	WLog_WARN(TAG,
++	          "ResetGraphics: %" PRIu32 "x%" PRIu32 " monitorCount=%" PRIu32
++	          " m0=(%" PRId32 ",%" PRId32 ",%" PRId32 ",%" PRId32 ",f=%" PRIu32 ")"
++	          " m1=(%" PRId32 ",%" PRId32 ",%" PRId32 ",%" PRId32 ",f=%" PRIu32 ")",
++	          pdu.width, pdu.height, pdu.monitorCount, monitors[0].left, monitors[0].top,
++	          monitors[0].right, monitors[0].bottom, monitors[0].flags,
++	          (count > 1) ? monitors[1].left : 0, (count > 1) ? monitors[1].top : 0,
++	          (count > 1) ? monitors[1].right : 0, (count > 1) ? monitors[1].bottom : 0,
++	          (count > 1) ? monitors[1].flags : 0);
+ 	IFCALLRET(context->ResetGraphics, error, context, &pdu);
+ 
+ 	if (error)

@@ -1,0 +1,64 @@
+--- a/server/shadow/shadow_encoder.h
++++ b/server/shadow/shadow_encoder.h
+@@ -77,6 +77,7 @@
+ 	UINT32 maxInFlight;
+ 	UINT64 lastAckTick;
+ 	BOOL gfxHeld;
++	BOOL gfxSurfaceNeedsReset;
+ 	BOOL everAcked; /* the client acknowledged a frame at least once */
+ 	BOOL warnedNoAck;
+ 	UINT32 statsMaxInFlight;
+--- a/server/shadow/shadow_client.c
++++ b/server/shadow/shadow_client.c
+@@ -1057,6 +1057,27 @@
+ 	client->areGfxCapsReady = (rc == CHANNEL_RC_OK);
+ 	client->confirmedCaps = *pdu->capsSet;
+ 
++	if ((rc == CHANNEL_RC_OK) && client->encoder)
++	{
++		/* Mid-session CAPS_ADVERTISE requires recreating the GFX surface and
++		 * resetting H.264 so the client receives ResetGraphics + CreateSurface + IDR. */
++		client->encoder->gfxSurfaceNeedsReset = TRUE;
++		client->encoder->lastAckframeId = client->encoder->frameId;
++		client->encoder->lastAckTick = GetTickCount64();
++
++		const UINT32 desktopW =
++		    freerdp_settings_get_uint32(client->context.settings, FreeRDP_DesktopWidth);
++		const UINT32 desktopH =
++		    freerdp_settings_get_uint32(client->context.settings, FreeRDP_DesktopHeight);
++		const RECTANGLE_16 fullRect = {
++			0, 0, (UINT16)MIN(desktopW, UINT16_MAX), (UINT16)MIN(desktopH, UINT16_MAX)
++		};
++		EnterCriticalSection(&client->lock);
++		(void)shadow_client_invalidate_rect(client, &fullRect);
++		LeaveCriticalSection(&client->lock);
++		client->encoder->gfxHeld = TRUE;
++	}
++
+ 	char buffer[128] = WINPR_C_ARRAY_INIT;
+ 	WLog_INFO(TAG, "selected GFX caps %s [0x%08" PRIx32 "] flags=%s",
+ 	          rdpgfx_caps_version_str(pdu->capsSet->version), pdu->capsSet->version,
+@@ -2837,8 +2857,23 @@
+ 				nHeight = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+ 			}
+ 
++			rdpShadowEncoder* encoder = client->encoder;
++			if (encoder && encoder->gfxSurfaceNeedsReset)
++			{
++				pStatus->gfxSurfaceCreated = FALSE;
++				encoder->gfxSurfaceNeedsReset = FALSE;
++				if (encoder->h264)
++				{
++					const UINT32 desktopW =
++					    freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
++					const UINT32 desktopH =
++					    freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
++					(void)h264_context_reset(encoder->h264, desktopW, desktopH);
++				}
++			}
++
+ 			/* Create primary surface if have not */
+ 			if (!pStatus->gfxSurfaceCreated)
+ 			{
+ 				/* Only init surface when we have h264 supported */
+ 				if (!(ret = shadow_client_rdpgfx_reset_graphic(client)))

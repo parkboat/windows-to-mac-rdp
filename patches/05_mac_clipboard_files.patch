@@ -1,0 +1,155 @@
+--- a/server/shadow/Mac/mac_clipboard.m
++++ b/server/shadow/Mac/mac_clipboard.m
+@@ -54,6 +54,7 @@
+ #define MAC_CLIPBOARD_MIME_TEXT "text/plain;charset=utf-8"
+ #define MAC_CLIPBOARD_MIME_HTML "text/html"
+ #define MAC_CLIPBOARD_MIME_IMAGE "image/bmp"
++#define MAC_CLIPBOARD_MIME_URI_LIST "text/uri-list"
+ 
+ /* a BMP file: BITMAPFILEHEADER, then BITMAPINFOHEADER */
+ #define MAC_CLIPBOARD_BMP_FILE_HEADER 14
+@@ -68,12 +69,14 @@
+ 	MAC_CLIPBOARD_TEXT,
+ 	MAC_CLIPBOARD_HTML,
+ 	MAC_CLIPBOARD_IMAGE,
++	MAC_CLIPBOARD_URI_LIST,
+ 	MAC_CLIPBOARD_KINDS
+ } macClipboardKind;
+ 
+-static const char *const mac_clipboard_mimes[MAC_CLIPBOARD_KINDS] = { MAC_CLIPBOARD_MIME_TEXT,
+-	                                                                  MAC_CLIPBOARD_MIME_HTML,
+-	                                                                  MAC_CLIPBOARD_MIME_IMAGE };
++static const char *const mac_clipboard_mimes[MAC_CLIPBOARD_KINDS] = {
++	MAC_CLIPBOARD_MIME_TEXT, MAC_CLIPBOARD_MIME_HTML, MAC_CLIPBOARD_MIME_IMAGE,
++	MAC_CLIPBOARD_MIME_URI_LIST
++};
+ 
+ struct mac_clipboard
+ {
+@@ -264,6 +267,85 @@
+ 	return tagged;
+ }
+ 
++/* Existing regular file URLs on the pasteboard. */
++static NSArray<NSURL *> *mac_clipboard_file_urls(NSPasteboard *pasteboard)
++{
++	WINPR_ASSERT(pasteboard);
++
++	NSArray *objects =
++	    [pasteboard readObjectsForClasses:@[ [NSURL class] ]
++	                              options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }];
++	if (objects.count == 0)
++		return nil;
++
++	NSFileManager *fm = [NSFileManager defaultManager];
++	NSMutableArray<NSURL *> *files = [NSMutableArray arrayWithCapacity:objects.count];
++	for (id obj in objects)
++	{
++		if (![obj isKindOfClass:[NSURL class]])
++			continue;
++		NSURL *url = (NSURL *)obj;
++		if (!url.isFileURL || !url.path)
++			continue;
++		BOOL isDir = NO;
++		if ([fm fileExistsAtPath:url.path isDirectory:&isDir] && !isDir)
++			[files addObject:url];
++	}
++	return (files.count > 0) ? files : nil;
++}
++
++/* UTF-8 text/uri-list payload from existing regular file URLs on the pasteboard. */
++static NSData *mac_clipboard_uri_list_data(NSPasteboard *pasteboard)
++{
++	NSArray<NSURL *> *files = mac_clipboard_file_urls(pasteboard);
++	if (files.count == 0)
++		return nil;
++
++	NSMutableArray<NSString *> *uris = [NSMutableArray arrayWithCapacity:files.count];
++	for (NSURL *url in files)
++	{
++		NSString *abs = url.absoluteString;
++		if (abs.length > 0)
++			[uris addObject:abs];
++	}
++	if (uris.count == 0)
++		return nil;
++
++	NSString *joined = [uris componentsJoinedByString:@"\r\n"];
++	return [joined dataUsingEncoding:NSUTF8StringEncoding];
++}
++
++/* Parse non-empty file:// lines from a client's text/uri-list payload. */
++static NSArray<NSURL *> *mac_clipboard_parse_uri_list(NSData *data)
++{
++	if (!data || (data.length == 0))
++		return nil;
++
++	NSString *raw = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
++	if (!raw)
++	{
++		WLog_WARN(TAG, "clipboard: the client's URI list is not UTF-8");
++		return nil;
++	}
++
++	NSArray<NSString *> *lines =
++	    [raw componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
++	NSMutableArray<NSURL *> *urls = [NSMutableArray array];
++	NSCharacterSet *trimSet = [NSCharacterSet whitespaceAndNewlineCharacterSet];
++	for (NSString *line in lines)
++	{
++		NSString *trimmed = [line stringByTrimmingCharactersInSet:trimSet];
++		if (trimmed.length == 0)
++			continue;
++		if (![trimmed hasPrefix:@"file://"])
++			continue;
++		NSURL *url = [NSURL URLWithString:trimmed];
++		if (url && [url isFileURL])
++			[urls addObject:url];
++	}
++	return (urls.count > 0) ? urls : nil;
++}
++
+ /* queue: forget the client's copy being fetched; answers to it are dropped */
+ static void mac_clipboard_drop_fetch(macClipboard *clipboard)
+ {
+@@ -307,6 +389,8 @@
+ 		if ([types containsObject:NSPasteboardTypePNG] ||
+ 		    [types containsObject:NSPasteboardTypeTIFF])
+ 			mimes[offered++] = MAC_CLIPBOARD_MIME_IMAGE;
++		if (mac_clipboard_file_urls(pasteboard))
++			mimes[offered++] = MAC_CLIPBOARD_MIME_URI_LIST;
+ 
+ 		WLog_DBG(TAG, "clipboard: the Mac offers %" PRIuz " mime types", offered);
+ 		if (!shadow_clipboard_session_changed(clipboard->server, mimes, offered))
+@@ -326,6 +410,8 @@
+ 		NSData *data = nil;
+ 		if (strcmp(mimeType, MAC_CLIPBOARD_MIME_IMAGE) == 0)
+ 			data = mac_clipboard_image_to_bmp(pasteboard);
++		else if (strcmp(mimeType, MAC_CLIPBOARD_MIME_URI_LIST) == 0)
++			data = mac_clipboard_uri_list_data(pasteboard);
+ 		else
+ 		{
+ 			NSPasteboardType type = (strcmp(mimeType, MAC_CLIPBOARD_MIME_HTML) == 0)
+@@ -357,6 +443,22 @@
+ 
+ 	@autoreleasepool
+ 	{
++		NSArray<NSURL *> *urls =
++		    mac_clipboard_parse_uri_list(clipboard->received[MAC_CLIPBOARD_URI_LIST]);
++		if (urls.count > 0)
++		{
++			mac_clipboard_drop_fetch(clipboard);
++			WLog_DBG(TAG, "clipboard: for the Mac: %" PRIuz " file URL(s)", (size_t)urls.count);
++			NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
++			[pasteboard clearContents];
++			if (![pasteboard writeObjects:urls])
++				WLog_WARN(TAG, "clipboard: the pasteboard did not take the client's file URLs");
++
++			clipboard->written = pasteboard.changeCount;
++			clipboard->seen = clipboard->written;
++			return;
++		}
++
+ 		NSData *text = nil;
+ 		if (clipboard->received[MAC_CLIPBOARD_TEXT])
+ 		{

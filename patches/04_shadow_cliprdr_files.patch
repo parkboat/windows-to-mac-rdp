@@ -1,0 +1,1085 @@
+--- a/server/shadow/shadow_cliprdr.c
++++ b/server/shadow/shadow_cliprdr.c
+@@ -37,16 +37,28 @@
+  * Data goes only to and from clients that may interact: a viewer sees the screen,
+  * not the clipboard. */
+ 
++#include <ctype.h>
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
+ #include <winpr/assert.h>
+ #include <winpr/cast.h>
+ #include <winpr/clipboard.h>
+ #include <winpr/collections.h>
+ #include <winpr/image.h>
++#include <winpr/string.h>
+ #include <winpr/synch.h>
+ #include <winpr/sysinfo.h>
+ #include <winpr/user.h>
+ 
+ #include <freerdp/log.h>
++#include <freerdp/utils/cliprdr_utils.h>
+ 
+ #include "shadow.h"
+ #include "shadow_cliprdr.h"
+@@ -63,12 +74,48 @@
+ 
+ #define SHADOW_CLIPBOARD_MIME_HTML "text/html"
+ #define SHADOW_CLIPBOARD_FORMAT_HTML "HTML Format"
++#define SHADOW_CLIPBOARD_MIME_URI_LIST "text/uri-list"
++#define SHADOW_CLIPBOARD_FORMAT_FILE_GROUP "FileGroupDescriptorW"
++
++/* Cap single downloaded file at 512MB and upload chunk at 4MB */
++#define SHADOW_CLIPBOARD_MAX_FILE_SIZE (512ULL * 1024ULL * 1024ULL)
++#define SHADOW_CLIPBOARD_UPLOAD_MAX_CHUNK (4U * 1024U * 1024U)
++#define SHADOW_CLIPBOARD_DL_CHUNK 65536U
+ 
+ /* the most mime types a client's clipboard turns into */
+ #define SHADOW_CLIPBOARD_MAX_OFFER 16
+ 
+ typedef struct
+ {
++	char* path;
++	UINT64 size;
++} ShadowClipboardFile;
++
++typedef enum
++{
++	SHADOW_CLIP_DL_NONE = 0,
++	SHADOW_CLIP_DL_SIZE,
++	SHADOW_CLIP_DL_RANGE
++} ShadowClipboardDlState;
++
++typedef struct
++{
++	char* tempDir;
++	FILEDESCRIPTORW* descriptors;
++	UINT32 nDescriptors;
++	UINT32 currentIndex;
++	ShadowClipboardDlState state;
++	UINT32 streamId;
++	int fd;
++	char* currentPath;
++	UINT64 expectedSize;
++	UINT64 offset;
++	char** savedPaths;
++	size_t nSavedPaths;
++} ShadowClipboardFileDownload;
++
++typedef struct
++{
+ 	rdpShadowClient* client;
+ 	BOOL ready; /* it sent its first Format List: it may get ours */
+ } ShadowClipboardPeer;
+@@ -90,8 +137,10 @@
+ 	UINT32 sourceId; /* as wClipboard numbers it */
+ 	UINT32 mimeId;
+ 	BOOL text;
++	BOOL fileList;
+ 	BOOL canceled; /* the answer is on its way, and nobody wants it */
+ 	UINT64 sent;
++	ShadowClipboardFileDownload* dl;
+ } ShadowClipboardFetch;
+ 
+ struct rdp_shadow_clipboard
+@@ -100,12 +149,15 @@
+ 	CRITICAL_SECTION lock;
+ 	wClipboard* convert;
+ 	UINT32 htmlId;
++	UINT32 fileGroupId;
+ 
+ 	wArrayList* peers;
+ 
+ 	/* the session's clipboard */
+ 	char** sessionMimes;
+ 	size_t nSessionMimes;
++	ShadowClipboardFile* sessionFiles;
++	UINT32 nSessionFiles;
+ 
+ 	/* the client whose clipboard the session offers */
+ 	rdpShadowClient* owner;
+@@ -116,6 +168,8 @@
+ 	BOOL readBusy;
+ 	wArrayList* fetches; /* the first is at the client while fetchBusy */
+ 	BOOL fetchBusy;
++	UINT32 fileSeq;
++	UINT32 nextStreamId;
+ };
+ 
+ static const char* const shadow_clipboard_text_mimes[] = { "text/plain;charset=utf-8",
+@@ -151,6 +205,53 @@
+ 	free((void*)mimes);
+ }
+ 
++static void shadow_clipboard_session_files_free(rdpShadowClipboard* clipboard)
++{
++	WINPR_ASSERT(clipboard);
++
++	if (clipboard->sessionFiles)
++	{
++		for (UINT32 x = 0; x < clipboard->nSessionFiles; x++)
++			free(clipboard->sessionFiles[x].path);
++		free(clipboard->sessionFiles);
++		clipboard->sessionFiles = nullptr;
++	}
++	clipboard->nSessionFiles = 0;
++}
++
++static void shadow_clipboard_dl_free(ShadowClipboardFileDownload* dl)
++{
++	if (!dl)
++		return;
++
++	if (dl->fd >= 0)
++	{
++		close(dl->fd);
++		dl->fd = -1;
++		if (dl->currentPath)
++			unlink(dl->currentPath);
++	}
++	free(dl->currentPath);
++	free(dl->tempDir);
++	free(dl->descriptors);
++	if (dl->savedPaths)
++	{
++		for (size_t x = 0; x < dl->nSavedPaths; x++)
++			free(dl->savedPaths[x]);
++		free((void*)dl->savedPaths);
++	}
++	free(dl);
++}
++
++static void shadow_clipboard_fetch_free(void* obj)
++{
++	ShadowClipboardFetch* fetch = obj;
++	if (!fetch)
++		return;
++	shadow_clipboard_dl_free(fetch->dl);
++	free(fetch);
++}
++
+ WINPR_ATTR_NODISCARD
+ static rdpShadowSubsystem* shadow_clipboard_subsystem(const rdpShadowClipboard* clipboard)
+ {
+@@ -218,6 +319,9 @@
+ 	else if ((formatId == clipboard->htmlId) &&
+ 	         shadow_clipboard_session_has(clipboard, SHADOW_CLIPBOARD_MIME_HTML))
+ 		return SHADOW_CLIPBOARD_MIME_HTML;
++	else if ((formatId == clipboard->fileGroupId) &&
++	         shadow_clipboard_session_has(clipboard, SHADOW_CLIPBOARD_MIME_URI_LIST))
++		return SHADOW_CLIPBOARD_MIME_URI_LIST;
+ 
+ 	return nullptr;
+ }
+@@ -230,7 +334,8 @@
+ 	WINPR_ASSERT(client->cliprdr);
+ 
+ 	char htmlName[] = SHADOW_CLIPBOARD_FORMAT_HTML;
+-	CLIPRDR_FORMAT formats[3] = WINPR_C_ARRAY_INIT;
++	char fileGroupName[] = SHADOW_CLIPBOARD_FORMAT_FILE_GROUP;
++	CLIPRDR_FORMAT formats[4] = WINPR_C_ARRAY_INIT;
+ 	UINT32 count = 0;
+ 
+ 	if (shadow_clipboard_session_mime(clipboard, CF_UNICODETEXT))
+@@ -242,6 +347,11 @@
+ 	}
+ 	if (shadow_clipboard_session_mime(clipboard, CF_DIB))
+ 		formats[count++].formatId = CF_DIB;
++	if (shadow_clipboard_session_mime(clipboard, clipboard->fileGroupId))
++	{
++		formats[count].formatId = clipboard->fileGroupId;
++		formats[count++].formatName = fileGroupName;
++	}
+ 
+ 	CLIPRDR_FORMAT_LIST list = WINPR_C_ARRAY_INIT;
+ 	list.common.msgType = CB_FORMAT_LIST;
+@@ -391,6 +501,13 @@
+ 			if (!fetch->canceled)
+ 				shadow_clipboard_provide(clipboard, fetch->request, nullptr, 0);
+ 			fetch->canceled = TRUE;
++			if (fetch->dl && (fetch->dl->fd >= 0))
++			{
++				close(fetch->dl->fd);
++				fetch->dl->fd = -1;
++				if (fetch->dl->currentPath)
++					unlink(fetch->dl->currentPath);
++			}
+ 			continue;
+ 		}
+ 
+@@ -485,6 +602,9 @@
+ 	if (shadow_clipboard_find_format(formats, count, 0, SHADOW_CLIPBOARD_FORMAT_HTML))
+ 		mimes[offered++] = SHADOW_CLIPBOARD_MIME_HTML;
+ 
++	if (shadow_clipboard_find_format(formats, count, 0, SHADOW_CLIPBOARD_FORMAT_FILE_GROUP))
++		mimes[offered++] = SHADOW_CLIPBOARD_MIME_URI_LIST;
++
+ 	if (shadow_clipboard_owner_image(formats, count))
+ 	{
+ 		for (size_t x = 0; x < ARRAYSIZE(shadow_clipboard_image_formats); x++)
+@@ -537,6 +657,7 @@
+ 	shadow_clipboard_mimes_free(clipboard->sessionMimes, clipboard->nSessionMimes);
+ 	clipboard->sessionMimes = nullptr;
+ 	clipboard->nSessionMimes = 0;
++	shadow_clipboard_session_files_free(clipboard);
+ 
+ 	shadow_clipboard_announce(clipboard, client);
+ 
+@@ -672,6 +793,709 @@
+ 	return CHANNEL_RC_OK;
+ }
+ 
++static int shadow_clipboard_hex_val(char c)
++{
++	if ((c >= '0') && (c <= '9'))
++		return c - '0';
++	if ((c >= 'a') && (c <= 'f'))
++		return c - 'a' + 10;
++	if ((c >= 'A') && (c <= 'F'))
++		return c - 'A' + 10;
++	return -1;
++}
++
++WINPR_ATTR_NODISCARD
++static char* shadow_clipboard_percent_decode(const char* src, size_t len)
++{
++	char* dst = malloc(len + 1);
++	if (!dst)
++		return nullptr;
++
++	size_t out = 0;
++	for (size_t i = 0; i < len; i++)
++	{
++		if ((src[i] == '%') && (i + 2 < len) && isxdigit((unsigned char)src[i + 1]) &&
++		    isxdigit((unsigned char)src[i + 2]))
++		{
++			const int hi = shadow_clipboard_hex_val(src[i + 1]);
++			const int lo = shadow_clipboard_hex_val(src[i + 2]);
++			const unsigned char byte = (unsigned char)((hi << 4) | lo);
++			if (byte == 0)
++			{
++				free(dst);
++				return nullptr;
++			}
++			dst[out++] = (char)byte;
++			i += 2;
++		}
++		else
++		{
++			dst[out++] = src[i];
++		}
++	}
++	dst[out] = '\0';
++	return dst;
++}
++
++WINPR_ATTR_NODISCARD
++static BOOL shadow_clipboard_parse_uri_list(const BYTE* data, size_t size,
++                                            ShadowClipboardFile** outFiles, UINT32* outCount)
++{
++	*outFiles = nullptr;
++	*outCount = 0;
++
++	if (!data || (size == 0))
++		return FALSE;
++
++	char* buf = malloc(size + 1);
++	if (!buf)
++		return FALSE;
++	memcpy(buf, data, size);
++	buf[size] = '\0';
++
++	ShadowClipboardFile* files = nullptr;
++	UINT32 count = 0;
++	UINT32 cap = 0;
++
++	char* cur = buf;
++	while (cur && (*cur != '\0'))
++	{
++		char* nl = strchr(cur, '\n');
++		size_t lineLen = nl ? (size_t)(nl - cur) : strlen(cur);
++		if ((lineLen > 0) && (cur[lineLen - 1] == '\r'))
++			lineLen--;
++		cur[lineLen] = '\0';
++
++		const char* line = cur;
++		cur = nl ? (nl + 1) : nullptr;
++
++		if ((lineLen == 0) || (line[0] == '#'))
++			continue;
++
++		const char* uriPath = nullptr;
++		if (strncmp(line, "file:///", 8) == 0)
++			uriPath = line + 7;
++		else if (strncmp(line, "file://localhost/", 17) == 0)
++			uriPath = line + 16;
++		else
++			continue;
++
++		char* localPath = shadow_clipboard_percent_decode(uriPath, strlen(uriPath));
++		if (!localPath)
++			continue;
++
++		struct stat st = WINPR_C_ARRAY_INIT;
++		if ((stat(localPath, &st) != 0) || !S_ISREG(st.st_mode) || (access(localPath, R_OK) != 0))
++		{
++			free(localPath);
++			continue;
++		}
++
++		if (count == cap)
++		{
++			const UINT32 newCap = cap ? (cap * 2) : 8;
++			ShadowClipboardFile* grown = realloc(files, newCap * sizeof(ShadowClipboardFile));
++			if (!grown)
++			{
++				free(localPath);
++				for (UINT32 x = 0; x < count; x++)
++					free(files[x].path);
++				free(files);
++				free(buf);
++				return FALSE;
++			}
++			files = grown;
++			cap = newCap;
++		}
++
++		files[count].path = localPath;
++		files[count].size = (UINT64)st.st_size;
++		count++;
++	}
++
++	free(buf);
++	*outFiles = files;
++	*outCount = count;
++	return count > 0;
++}
++
++static void shadow_clipboard_send_file_list(rdpShadowClipboard* clipboard,
++                                            CliprdrServerContext* cliprdr, const BYTE* data,
++                                            size_t size)
++{
++	ShadowClipboardFile* files = nullptr;
++	UINT32 count = 0;
++
++	shadow_clipboard_session_files_free(clipboard);
++	if (!shadow_clipboard_parse_uri_list(data, size, &files, &count))
++	{
++		shadow_clipboard_respond(cliprdr, nullptr, 0);
++		return;
++	}
++
++	clipboard->sessionFiles = files;
++	clipboard->nSessionFiles = count;
++
++	FILEDESCRIPTORW* descriptors = calloc(count, sizeof(FILEDESCRIPTORW));
++	if (!descriptors)
++	{
++		shadow_clipboard_respond(cliprdr, nullptr, 0);
++		return;
++	}
++
++	for (UINT32 x = 0; x < count; x++)
++	{
++		FILEDESCRIPTORW* fd = &descriptors[x];
++		fd->dwFlags = FD_FILESIZE | FD_ATTRIBUTES;
++		fd->dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
++		fd->nFileSizeLow = (UINT32)(files[x].size & 0xFFFFFFFFULL);
++		fd->nFileSizeHigh = (UINT32)(files[x].size >> 32);
++
++		const char* slash = strrchr(files[x].path, '/');
++		const char* base = slash ? (slash + 1) : files[x].path;
++		if (ConvertUtf8NToWChar(base, strlen(base), fd->cFileName, ARRAYSIZE(fd->cFileName) - 1) < 0)
++		{
++			free(descriptors);
++			shadow_clipboard_respond(cliprdr, nullptr, 0);
++			return;
++		}
++	}
++
++	BYTE* payload = nullptr;
++	UINT32 payloadLen = 0;
++	const UINT rc = cliprdr_serialize_file_list_ex(0, descriptors, count, &payload, &payloadLen);
++	free(descriptors);
++
++	if (rc != CHANNEL_RC_OK)
++	{
++		free(payload);
++		shadow_clipboard_respond(cliprdr, nullptr, 0);
++		return;
++	}
++
++	shadow_clipboard_respond(cliprdr, payload, payloadLen);
++	free(payload);
++}
++
++WINPR_ATTR_NODISCARD
++static char* shadow_clipboard_sanitize_filename(const WCHAR* wname, size_t maxChars)
++{
++	size_t wlen = 0;
++	while ((wlen < maxChars) && (wname[wlen] != 0))
++		wlen++;
++	if (wlen == 0)
++		return nullptr;
++
++	char utf8[520] = WINPR_C_ARRAY_INIT;
++	const SSIZE_T ulen = ConvertWCharNToUtf8(wname, wlen, utf8, sizeof(utf8) - 1);
++	if (ulen <= 0)
++		return nullptr;
++	utf8[ulen] = '\0';
++
++	/* Strip any directory prefix */
++	const char* base = utf8;
++	for (const char* p = utf8; *p != '\0'; p++)
++	{
++		if ((*p == '/') || (*p == '\\'))
++			base = p + 1;
++	}
++
++	if ((base[0] == '\0') || (strcmp(base, ".") == 0) || (strcmp(base, "..") == 0))
++		return nullptr;
++
++	return _strdup(base);
++}
++
++static void shadow_clipboard_remove_dir(const char* dirPath)
++{
++	if (!dirPath)
++		return;
++
++	DIR* dir = opendir(dirPath);
++	if (dir)
++	{
++		struct dirent* ent = nullptr;
++		while ((ent = readdir(dir)) != nullptr)
++		{
++			if ((strcmp(ent->d_name, ".") == 0) || (strcmp(ent->d_name, "..") == 0))
++				continue;
++			char* child = nullptr;
++			const size_t len = strlen(dirPath) + strlen(ent->d_name) + 2;
++			child = malloc(len);
++			if (child)
++			{
++				snprintf(child, len, "%s/%s", dirPath, ent->d_name);
++				(void)unlink(child);
++				free(child);
++			}
++		}
++		(void)closedir(dir);
++	}
++	(void)rmdir(dirPath);
++}
++
++WINPR_ATTR_NODISCARD
++static char* shadow_clipboard_ensure_temp_dir(rdpShadowClipboard* clipboard)
++{
++	char baseDir[128] = WINPR_C_ARRAY_INIT;
++	snprintf(baseDir, sizeof(baseDir), "/tmp/rdp-clip-%lu", (unsigned long)getuid());
++	if ((mkdir(baseDir, 0700) != 0) && (errno != EEXIST))
++		return nullptr;
++
++	clipboard->fileSeq++;
++	char* seqDir = malloc(160);
++	if (!seqDir)
++		return nullptr;
++	snprintf(seqDir, 160, "%s/%u", baseDir, clipboard->fileSeq);
++	shadow_clipboard_remove_dir(seqDir);
++	if (mkdir(seqDir, 0700) != 0)
++	{
++		free(seqDir);
++		return nullptr;
++	}
++
++	if (clipboard->fileSeq > 2)
++	{
++		char oldDir[160] = WINPR_C_ARRAY_INIT;
++		snprintf(oldDir, sizeof(oldDir), "%s/%u", baseDir, clipboard->fileSeq - 2);
++		shadow_clipboard_remove_dir(oldDir);
++	}
++
++	return seqDir;
++}
++
++WINPR_ATTR_NODISCARD
++static char* shadow_clipboard_build_uri_list(char* const* paths, size_t count, size_t* outLen)
++{
++	static const char hex[] = "0123456789ABCDEF";
++	size_t total = 0;
++
++	for (size_t i = 0; i < count; i++)
++	{
++		total += 7; /* "file://" */
++		for (const unsigned char* p = (const unsigned char*)paths[i]; *p != '\0'; p++)
++		{
++			const unsigned char c = *p;
++			if (isalnum(c) || (c == '-') || (c == '.') || (c == '_') || (c == '~') || (c == '/'))
++				total += 1;
++			else
++				total += 3;
++		}
++		total += 2; /* "\r\n" */
++	}
++
++	char* out = malloc(total + 1);
++	if (!out)
++		return nullptr;
++
++	size_t pos = 0;
++	for (size_t i = 0; i < count; i++)
++	{
++		memcpy(out + pos, "file://", 7);
++		pos += 7;
++		for (const unsigned char* p = (const unsigned char*)paths[i]; *p != '\0'; p++)
++		{
++			const unsigned char c = *p;
++			if (isalnum(c) || (c == '-') || (c == '.') || (c == '_') || (c == '~') || (c == '/'))
++			{
++				out[pos++] = (char)c;
++			}
++			else
++			{
++				out[pos++] = '%';
++				out[pos++] = hex[(c >> 4) & 0x0F];
++				out[pos++] = hex[c & 0x0F];
++			}
++		}
++		out[pos++] = '\r';
++		out[pos++] = '\n';
++	}
++	out[pos] = '\0';
++	*outLen = pos;
++	return out;
++}
++
++static void shadow_clipboard_finish_file_fetch(rdpShadowClipboard* clipboard,
++                                               ShadowClipboardFetch* fetch, BOOL success)
++{
++	if (!fetch->canceled)
++	{
++		if (success && fetch->dl && (fetch->dl->nSavedPaths > 0))
++		{
++			size_t uriLen = 0;
++			char* uriList = shadow_clipboard_build_uri_list(fetch->dl->savedPaths,
++			                                                fetch->dl->nSavedPaths, &uriLen);
++			if (uriList)
++			{
++				shadow_clipboard_provide(clipboard, fetch->request, (const BYTE*)uriList, uriLen);
++				free(uriList);
++			}
++			else
++			{
++				shadow_clipboard_provide(clipboard, fetch->request, nullptr, 0);
++			}
++		}
++		else
++		{
++			shadow_clipboard_provide(clipboard, fetch->request, nullptr, 0);
++		}
++	}
++
++	clipboard->fetchBusy = FALSE;
++	if (!ArrayList_RemoveAt(clipboard->fetches, 0))
++		WLog_WARN(TAG, "cannot drop a clipboard request");
++	shadow_clipboard_fetch_next(clipboard);
++}
++
++WINPR_ATTR_NODISCARD
++static BOOL shadow_clipboard_dl_request(rdpShadowClipboard* clipboard, ShadowClipboardFetch* fetch,
++                                        UINT32 dwFlags, UINT64 offset, UINT32 cbRequested)
++{
++	ShadowClipboardFileDownload* dl = fetch->dl;
++	CliprdrServerContext* cliprdr = fetch->client->cliprdr;
++
++	dl->streamId = ++clipboard->nextStreamId;
++
++	CLIPRDR_FILE_CONTENTS_REQUEST req = WINPR_C_ARRAY_INIT;
++	req.common.msgType = CB_FILECONTENTS_REQUEST;
++	req.streamId = dl->streamId;
++	req.listIndex = dl->currentIndex;
++	req.dwFlags = dwFlags;
++	req.nPositionLow = (UINT32)(offset & 0xFFFFFFFFULL);
++	req.nPositionHigh = (UINT32)(offset >> 32);
++	req.cbRequested = cbRequested;
++
++	const UINT rc = cliprdr->ServerFileContentsRequest(cliprdr, &req);
++	if (rc != CHANNEL_RC_OK)
++	{
++		WLog_WARN(TAG, "ServerFileContentsRequest failed with %" PRIu32, rc);
++		return FALSE;
++	}
++	fetch->sent = GetTickCount64();
++	return TRUE;
++}
++
++static void shadow_clipboard_dl_advance(rdpShadowClipboard* clipboard, ShadowClipboardFetch* fetch)
++{
++	ShadowClipboardFileDownload* dl = fetch->dl;
++
++	while (dl->currentIndex < dl->nDescriptors)
++	{
++		const FILEDESCRIPTORW* desc = &dl->descriptors[dl->currentIndex];
++		if ((desc->dwFlags & FD_ATTRIBUTES) && (desc->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
++		{
++			dl->currentIndex++;
++			continue;
++		}
++
++		if (desc->dwFlags & FD_FILESIZE)
++		{
++			const UINT64 declaredSize =
++			    ((UINT64)desc->nFileSizeHigh << 32) | (UINT64)desc->nFileSizeLow;
++			if (declaredSize > SHADOW_CLIPBOARD_MAX_FILE_SIZE)
++			{
++				WLog_WARN(TAG, "clipboard file exceeds 512MB limit");
++				shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++				return;
++			}
++		}
++
++		char* name = shadow_clipboard_sanitize_filename(desc->cFileName, ARRAYSIZE(desc->cFileName));
++		if (!name)
++		{
++			dl->currentIndex++;
++			continue;
++		}
++
++		const size_t pathLen = strlen(dl->tempDir) + 1 + strlen(name) + 1;
++		char* fullPath = malloc(pathLen);
++		if (!fullPath)
++		{
++			free(name);
++			shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++			return;
++		}
++		snprintf(fullPath, pathLen, "%s/%s", dl->tempDir, name);
++		free(name);
++
++		free(dl->currentPath);
++		dl->currentPath = fullPath;
++		dl->state = SHADOW_CLIP_DL_SIZE;
++		if (!shadow_clipboard_dl_request(clipboard, fetch, FILECONTENTS_SIZE, 0, 8))
++		{
++			shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++			return;
++		}
++		return;
++	}
++
++	shadow_clipboard_finish_file_fetch(clipboard, fetch, dl->nSavedPaths > 0);
++}
++
++WINPR_ATTR_NODISCARD
++static UINT shadow_clipboard_client_file_contents_request(
++    CliprdrServerContext* context, const CLIPRDR_FILE_CONTENTS_REQUEST* request)
++{
++	WINPR_ASSERT(context);
++	WINPR_ASSERT(request);
++
++	rdpShadowClient* client = context->custom;
++	WINPR_ASSERT(client);
++	rdpShadowClipboard* clipboard = client->server->clipboard;
++	WINPR_ASSERT(clipboard);
++
++	char* path = nullptr;
++	UINT64 fileSize = 0;
++	BOOL valid = FALSE;
++
++	EnterCriticalSection(&clipboard->lock);
++	if (client->mayInteract && shadow_clipboard_peer(clipboard, client) &&
++	    (clipboard->owner == nullptr) && (request->listIndex < clipboard->nSessionFiles))
++	{
++		path = _strdup(clipboard->sessionFiles[request->listIndex].path);
++		fileSize = clipboard->sessionFiles[request->listIndex].size;
++		valid = (path != nullptr);
++	}
++	LeaveCriticalSection(&clipboard->lock);
++
++	CLIPRDR_FILE_CONTENTS_RESPONSE response = WINPR_C_ARRAY_INIT;
++	response.common.msgType = CB_FILECONTENTS_RESPONSE;
++	response.common.msgFlags = CB_RESPONSE_FAIL;
++	response.streamId = request->streamId;
++
++	BYTE* buf = nullptr;
++	BYTE sizeBuf[8] = WINPR_C_ARRAY_INIT;
++
++	if (valid && (request->dwFlags == FILECONTENTS_SIZE))
++	{
++		for (int i = 0; i < 8; i++)
++			sizeBuf[i] = (BYTE)((fileSize >> (i * 8)) & 0xFF);
++		response.common.msgFlags = CB_RESPONSE_OK;
++		response.common.dataLen = 8;
++		response.cbRequested = 8;
++		response.requestedData = sizeBuf;
++	}
++	else if (valid && (request->dwFlags == FILECONTENTS_RANGE))
++	{
++		const UINT64 offset =
++		    ((UINT64)request->nPositionHigh << 32) | (UINT64)request->nPositionLow;
++		UINT32 toRead = request->cbRequested;
++		if (toRead > SHADOW_CLIPBOARD_UPLOAD_MAX_CHUNK)
++			toRead = SHADOW_CLIPBOARD_UPLOAD_MAX_CHUNK;
++
++		if (toRead == 0)
++		{
++			response.common.msgFlags = CB_RESPONSE_OK;
++			response.common.dataLen = 0;
++			response.cbRequested = 0;
++			response.requestedData = nullptr;
++		}
++		else
++		{
++			const int fd = open(path, O_RDONLY);
++			if (fd >= 0)
++			{
++				buf = malloc(toRead);
++				if (buf)
++				{
++					size_t totalRead = 0;
++					BOOL readErr = FALSE;
++					while (totalRead < toRead)
++					{
++						const ssize_t n = pread(fd, buf + totalRead, toRead - totalRead,
++						                        (off_t)(offset + totalRead));
++						if (n > 0)
++						{
++							totalRead += (size_t)n;
++						}
++						else if (n == 0)
++						{
++							break;
++						}
++						else if (errno != EINTR)
++						{
++							readErr = TRUE;
++							break;
++						}
++					}
++
++					if (!readErr)
++					{
++						response.common.msgFlags = CB_RESPONSE_OK;
++						response.common.dataLen = (UINT32)totalRead;
++						response.cbRequested = (UINT32)totalRead;
++						response.requestedData = buf;
++					}
++				}
++				close(fd);
++			}
++		}
++	}
++
++	const UINT rc = context->ServerFileContentsResponse(context, &response);
++	if (rc != CHANNEL_RC_OK)
++		WLog_WARN(TAG, "ServerFileContentsResponse failed with %" PRIu32, rc);
++
++	free(buf);
++	free(path);
++	return CHANNEL_RC_OK;
++}
++
++WINPR_ATTR_NODISCARD
++static UINT shadow_clipboard_client_file_contents_response(
++    CliprdrServerContext* context, const CLIPRDR_FILE_CONTENTS_RESPONSE* response)
++{
++	WINPR_ASSERT(context);
++	WINPR_ASSERT(response);
++
++	rdpShadowClient* client = context->custom;
++	WINPR_ASSERT(client);
++	rdpShadowClipboard* clipboard = client->server->clipboard;
++	WINPR_ASSERT(clipboard);
++
++	EnterCriticalSection(&clipboard->lock);
++	ShadowClipboardFetch* fetch =
++	    clipboard->fetchBusy ? ArrayList_GetItem(clipboard->fetches, 0) : nullptr;
++	if (!fetch || (fetch->client != client) || !fetch->dl)
++	{
++		LeaveCriticalSection(&clipboard->lock);
++		return CHANNEL_RC_OK;
++	}
++
++	if (fetch->canceled)
++	{
++		shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++		LeaveCriticalSection(&clipboard->lock);
++		return CHANNEL_RC_OK;
++	}
++
++	ShadowClipboardFileDownload* dl = fetch->dl;
++	if (response->streamId != dl->streamId)
++	{
++		LeaveCriticalSection(&clipboard->lock);
++		return CHANNEL_RC_OK;
++	}
++
++	if ((response->common.msgFlags & CB_RESPONSE_OK) == 0)
++	{
++		shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++		LeaveCriticalSection(&clipboard->lock);
++		return CHANNEL_RC_OK;
++	}
++
++	if (dl->state == SHADOW_CLIP_DL_SIZE)
++	{
++		if ((response->cbRequested < 8) || !response->requestedData)
++		{
++			shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++			LeaveCriticalSection(&clipboard->lock);
++			return CHANNEL_RC_OK;
++		}
++
++		UINT64 fileSize = 0;
++		for (int i = 0; i < 8; i++)
++			fileSize |= ((UINT64)response->requestedData[i]) << (i * 8);
++
++		if (fileSize > SHADOW_CLIPBOARD_MAX_FILE_SIZE)
++		{
++			WLog_WARN(TAG, "clipboard file size %" PRIu64 " exceeds 512MB limit", fileSize);
++			shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++			LeaveCriticalSection(&clipboard->lock);
++			return CHANNEL_RC_OK;
++		}
++
++		dl->fd = open(dl->currentPath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++		if (dl->fd < 0)
++		{
++			shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++			LeaveCriticalSection(&clipboard->lock);
++			return CHANNEL_RC_OK;
++		}
++
++		dl->expectedSize = fileSize;
++		dl->offset = 0;
++
++		if (fileSize == 0)
++		{
++			close(dl->fd);
++			dl->fd = -1;
++			dl->savedPaths[dl->nSavedPaths++] = dl->currentPath;
++			dl->currentPath = nullptr;
++			dl->currentIndex++;
++			shadow_clipboard_dl_advance(clipboard, fetch);
++		}
++		else
++		{
++			dl->state = SHADOW_CLIP_DL_RANGE;
++			const UINT32 chunk = (fileSize < SHADOW_CLIPBOARD_DL_CHUNK) ? (UINT32)fileSize
++			                                                            : SHADOW_CLIPBOARD_DL_CHUNK;
++			if (!shadow_clipboard_dl_request(clipboard, fetch, FILECONTENTS_RANGE, 0, chunk))
++				shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++		}
++	}
++	else if (dl->state == SHADOW_CLIP_DL_RANGE)
++	{
++		const UINT32 len = response->cbRequested;
++		if ((len > 0) && !response->requestedData)
++		{
++			shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++			LeaveCriticalSection(&clipboard->lock);
++			return CHANNEL_RC_OK;
++		}
++
++		if (dl->offset + len > SHADOW_CLIPBOARD_MAX_FILE_SIZE)
++		{
++			shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++			LeaveCriticalSection(&clipboard->lock);
++			return CHANNEL_RC_OK;
++		}
++
++		size_t written = 0;
++		while (written < len)
++		{
++			const ssize_t n = write(dl->fd, response->requestedData + written, len - written);
++			if (n > 0)
++			{
++				written += (size_t)n;
++			}
++			else if ((n < 0) && (errno == EINTR))
++			{
++				continue;
++			}
++			else
++			{
++				shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++				LeaveCriticalSection(&clipboard->lock);
++				return CHANNEL_RC_OK;
++			}
++		}
++
++		dl->offset += len;
++		if ((len == 0) || (dl->offset >= dl->expectedSize))
++		{
++			close(dl->fd);
++			dl->fd = -1;
++			dl->savedPaths[dl->nSavedPaths++] = dl->currentPath;
++			dl->currentPath = nullptr;
++			dl->currentIndex++;
++			shadow_clipboard_dl_advance(clipboard, fetch);
++		}
++		else
++		{
++			const UINT64 remaining = dl->expectedSize - dl->offset;
++			const UINT32 chunk = (remaining < SHADOW_CLIPBOARD_DL_CHUNK)
++			                         ? (UINT32)remaining
++			                         : SHADOW_CLIPBOARD_DL_CHUNK;
++			if (!shadow_clipboard_dl_request(clipboard, fetch, FILECONTENTS_RANGE, dl->offset,
++			                                 chunk))
++				shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++		}
++	}
++
++	LeaveCriticalSection(&clipboard->lock);
++	return CHANNEL_RC_OK;
++}
++
+ WINPR_ATTR_NODISCARD
+ static UINT shadow_clipboard_client_data_response(CliprdrServerContext* context,
+                                                   const CLIPRDR_FORMAT_DATA_RESPONSE* response)
+@@ -689,6 +1476,41 @@
+ 	    clipboard->fetchBusy ? ArrayList_GetItem(clipboard->fetches, 0) : nullptr;
+ 	if (fetch && (fetch->client == client))
+ 	{
++		if (fetch->fileList && !fetch->canceled &&
++		    ((response->common.msgFlags & CB_RESPONSE_OK) != 0))
++		{
++			FILEDESCRIPTORW* descriptors = nullptr;
++			UINT32 nDescriptors = 0;
++			const UINT parseRc = cliprdr_parse_file_list(
++			    response->requestedFormatData, response->common.dataLen, &descriptors, &nDescriptors);
++
++			if ((parseRc == CHANNEL_RC_OK) && (nDescriptors > 0))
++			{
++				ShadowClipboardFileDownload* dl = calloc(1, sizeof(ShadowClipboardFileDownload));
++				if (dl)
++				{
++					dl->fd = -1;
++					dl->tempDir = shadow_clipboard_ensure_temp_dir(clipboard);
++					dl->descriptors = descriptors;
++					dl->nDescriptors = nDescriptors;
++					dl->savedPaths = calloc(nDescriptors, sizeof(char*));
++					if (dl->tempDir && dl->savedPaths)
++					{
++						fetch->dl = dl;
++						shadow_clipboard_dl_advance(clipboard, fetch);
++						LeaveCriticalSection(&clipboard->lock);
++						return CHANNEL_RC_OK;
++					}
++					dl->descriptors = nullptr;
++					shadow_clipboard_dl_free(dl);
++				}
++			}
++			free(descriptors);
++			shadow_clipboard_finish_file_fetch(clipboard, fetch, FALSE);
++			LeaveCriticalSection(&clipboard->lock);
++			return CHANNEL_RC_OK;
++		}
++
+ 		clipboard->fetchBusy = FALSE;
+ 
+ 		if (!fetch->canceled)
+@@ -754,6 +1576,7 @@
+ 	shadow_clipboard_mimes_free(clipboard->sessionMimes, clipboard->nSessionMimes);
+ 	clipboard->sessionMimes = mimes;
+ 	clipboard->nSessionMimes = count;
++	shadow_clipboard_session_files_free(clipboard);
+ 	shadow_clipboard_announce(clipboard, nullptr);
+ 	LeaveCriticalSection(&clipboard->lock);
+ 	return TRUE;
+@@ -782,14 +1605,21 @@
+ 
+ 		if (read->client)
+ 		{
+-			const UINT32 mimeId = ClipboardRegisterFormat(clipboard->convert, read->mime);
+-			UINT32 converted = 0;
+-			BYTE* payload =
+-			    shadow_clipboard_convert(clipboard, mimeId, read->formatId, data, size, &converted);
+-			WLog_DBG(TAG, "session data: %" PRIuz " bytes of %s, %" PRIu32 " for the client", size,
+-			         read->mime, converted);
+-			shadow_clipboard_respond(read->client->cliprdr, payload, converted);
+-			free(payload);
++			if (strcmp(read->mime, SHADOW_CLIPBOARD_MIME_URI_LIST) == 0)
++			{
++				shadow_clipboard_send_file_list(clipboard, read->client->cliprdr, data, size);
++			}
++			else
++			{
++				const UINT32 mimeId = ClipboardRegisterFormat(clipboard->convert, read->mime);
++				UINT32 converted = 0;
++				BYTE* payload = shadow_clipboard_convert(clipboard, mimeId, read->formatId, data,
++				                                         size, &converted);
++				WLog_DBG(TAG, "session data: %" PRIuz " bytes of %s, %" PRIu32 " for the client",
++				         size, read->mime, converted);
++				shadow_clipboard_respond(read->client->cliprdr, payload, converted);
++				free(payload);
++			}
+ 		}
+ 
+ 		if (!ArrayList_RemoveAt(clipboard->reads, 0))
+@@ -835,7 +1665,10 @@
+ 	{
+ 		const CLIPRDR_FORMAT* formats = clipboard->ownerFormats;
+ 		const UINT32 count = clipboard->nOwnerFormats;
+-		if (strcmp(mimeType, SHADOW_CLIPBOARD_MIME_HTML) == 0)
++		if (strcmp(mimeType, SHADOW_CLIPBOARD_MIME_URI_LIST) == 0)
++			source =
++			    shadow_clipboard_find_format(formats, count, 0, SHADOW_CLIPBOARD_FORMAT_FILE_GROUP);
++		else if (strcmp(mimeType, SHADOW_CLIPBOARD_MIME_HTML) == 0)
+ 			source = shadow_clipboard_find_format(formats, count, 0, SHADOW_CLIPBOARD_FORMAT_HTML);
+ 		else if (strncmp(mimeType, "image/", 6) == 0)
+ 			source = shadow_clipboard_owner_image(formats, count);
+@@ -856,7 +1689,8 @@
+ 			                      ? ClipboardRegisterFormat(clipboard->convert, source->formatName)
+ 			                      : source->formatId;
+ 			fetch->mimeId = ClipboardRegisterFormat(clipboard->convert, mimeType);
+-			fetch->text = strncmp(mimeType, "image/", 6) != 0;
++			fetch->fileList = (strcmp(mimeType, SHADOW_CLIPBOARD_MIME_URI_LIST) == 0);
++			fetch->text = (strncmp(mimeType, "image/", 6) != 0) && !fetch->fileList;
+ 			queued = ArrayList_Append(clipboard->fetches, fetch);
+ 			if (!queued)
+ 				free(fetch);
+@@ -908,10 +1742,12 @@
+ 	reads->fnObjectFree = shadow_clipboard_read_free;
+ 	wObject* fetches = ArrayList_Object(clipboard->fetches);
+ 	WINPR_ASSERT(fetches);
+-	fetches->fnObjectFree = free;
++	fetches->fnObjectFree = shadow_clipboard_fetch_free;
+ 
+ 	clipboard->htmlId = ClipboardRegisterFormat(clipboard->convert, SHADOW_CLIPBOARD_FORMAT_HTML);
+-	if (clipboard->htmlId == 0)
++	clipboard->fileGroupId =
++	    ClipboardRegisterFormat(clipboard->convert, SHADOW_CLIPBOARD_FORMAT_FILE_GROUP);
++	if ((clipboard->htmlId == 0) || (clipboard->fileGroupId == 0))
+ 		goto fail;
+ 	return clipboard;
+ 
+@@ -930,6 +1766,7 @@
+ 	ArrayList_Free(clipboard->peers);
+ 	shadow_clipboard_formats_free(clipboard->ownerFormats, clipboard->nOwnerFormats);
+ 	shadow_clipboard_mimes_free(clipboard->sessionMimes, clipboard->nSessionMimes);
++	shadow_clipboard_session_files_free(clipboard);
+ 	ClipboardDestroy(clipboard->convert);
+ 	DeleteCriticalSection(&clipboard->lock);
+ 	free(clipboard);
+@@ -956,10 +1793,15 @@
+ 	cliprdr->rdpcontext = &client->context;
+ 	cliprdr->autoInitializationSequence = TRUE;
+ 	cliprdr->useLongFormatNames = TRUE;
++	cliprdr->streamFileClipEnabled = TRUE;
++	cliprdr->fileClipNoFilePaths = TRUE;
++	cliprdr->hasHugeFileSupport = TRUE;
+ 	cliprdr->ClientCapabilities = shadow_clipboard_client_capabilities;
+ 	cliprdr->ClientFormatList = shadow_clipboard_client_format_list;
+ 	cliprdr->ClientFormatDataRequest = shadow_clipboard_client_data_request;
+ 	cliprdr->ClientFormatDataResponse = shadow_clipboard_client_data_response;
++	cliprdr->ClientFileContentsRequest = shadow_clipboard_client_file_contents_request;
++	cliprdr->ClientFileContentsResponse = shadow_clipboard_client_file_contents_response;
+ 
+ 	ShadowClipboardPeer* peer = calloc(1, sizeof(ShadowClipboardPeer));
+ 	if (!peer)

@@ -1,0 +1,133 @@
+diff --git a/include/freerdp/server/shadow.h b/b/include/freerdp/server/shadow.h
+index be038e8..777dbbd 100644
+--- a/include/freerdp/server/shadow.h
++++ b/include/freerdp/server/shadow.h
+@@ -347,6 +347,7 @@ extern "C"
+ 		    ClipboardProvide; /** @since version 3.34.0 */
+ 
+ 		WINPR_ATTR_NODISCARD pfnShadowClientResize ClientResize; /** @since version 3.34.0 */
++		WINPR_ATTR_NODISCARD pfnShadowClientConnect AdjustMonitors;
+ 	};
+ 
+ /* Definition of message between subsystem and clients */
+diff --git a/server/shadow/Mac/mac_shadow.c b/b/server/shadow/Mac/mac_shadow.c
+index ce59293..c5e5c75 100644
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
+@@ -2114,50 +2114,62 @@ static BOOL mac_shadow_client_resize(rdpShadowSubsystem* subsystem, rdpShadowCli
+ 	return mac_shadow_request_size(mac, width, height) != 0;
+ }
+ 
+-/* A connected client keeps the display awake: when it turns off there is
+- * nothing left to capture. The first client also wakes it, if it slept. */
++/* Called before shadow_monitor_layout_apply so virtual displays exist before MonitorCount is clamped. */
+ WINPR_ATTR_NODISCARD
+-static BOOL mac_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShadowClient* client)
++static BOOL mac_shadow_adjust_monitors(rdpShadowSubsystem* subsystem, rdpShadowClient* client)
+ {
+ 	macShadowSubsystem* mac = (macShadowSubsystem*)subsystem;
+ 	WINPR_ASSERT(mac);
+ 	WINPR_ASSERT(client);
+ 
+-	/* the client is remembered, not only counted: mayInteract can change until it
+-	 * leaves, and the disconnect must undo exactly what is done here */
+-	if (mac->multimonEnabled && client->mayInteract && mac->vdisplay && subsystem->server &&
+-	    (subsystem->server->selectedMonitor == UINT32_MAX))
++	if (!mac->multimonEnabled || !mac->vdisplay || !subsystem->server ||
++	    !subsystem->server->mayInteract || (subsystem->server->selectedMonitor != UINT32_MAX))
++		return TRUE;
++
++	RdpMonitorSpec specs[RDP_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
++	const UINT32 specCount = mac_dynlayout_extract(client, specs, RDP_MAX_MONITORS);
++	WLog_WARN(TAG, "adjust_monitors: client requested %" PRIu32 " monitors (current %" PRIu32 ")",
++	          specCount, subsystem->numMonitors);
++	if ((specCount > 1) &&
++	    !mac_dynlayout_matches(specs, specCount, subsystem->monitors, subsystem->numMonitors))
+ 	{
+-		RdpMonitorSpec specs[RDP_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
+-		const UINT32 specCount = mac_dynlayout_extract(client, specs, RDP_MAX_MONITORS);
+-		WLog_INFO(TAG, "multimon client connect: extracted %" PRIu32 " monitors (current %" PRIu32 ")",
+-		          specCount, subsystem->numMonitors);
+-		if ((specCount > 1) &&
+-		    !mac_dynlayout_matches(specs, specCount, subsystem->monitors, subsystem->numMonitors))
++		MacLayoutReq* req = calloc(1, sizeof(MacLayoutReq));
++		if (req)
+ 		{
+-			MacLayoutReq* req = calloc(1, sizeof(MacLayoutReq));
+-			if (req)
++			memcpy(req->specs, specs, sizeof(RdpMonitorSpec) * specCount);
++			req->count = specCount;
++			const LONG reqId = InterlockedIncrement(&mac->sizeRequested);
++			req->request = reqId;
++			if (MessageQueue_Post(mac->common.MsgPipe->In, nullptr, MAC_SHADOW_MSG_APPLY_LAYOUT,
++			                      req, nullptr))
+ 			{
+-				memcpy(req->specs, specs, sizeof(RdpMonitorSpec) * specCount);
+-				req->count = specCount;
+-				const LONG reqId = InterlockedIncrement(&mac->sizeRequested);
+-				req->request = reqId;
+-				if (MessageQueue_Post(mac->common.MsgPipe->In, nullptr, MAC_SHADOW_MSG_APPLY_LAYOUT,
+-				                      req, nullptr))
+-				{
+-					const UINT64 end = GetTickCount64() + MAC_SHADOW_RESIZE_WAIT_MS;
+-					while ((InterlockedCompareExchange(&mac->sizeHandled, 0, 0) < reqId) &&
+-					       (GetTickCount64() < end))
+-						Sleep(10);
+-				}
+-				else
+-				{
+-					free(req);
+-				}
++				const UINT64 end = GetTickCount64() + 4000;
++				while ((InterlockedCompareExchange(&mac->sizeHandled, 0, 0) < reqId) &&
++				       (GetTickCount64() < end))
++					Sleep(10);
++			}
++			else
++			{
++				free(req);
+ 			}
+ 		}
+ 	}
+-	else if (mac->resize && client->mayInteract)
++
++	return TRUE;
++}
++
++/* A connected client keeps the display awake: when it turns off there is
++ * nothing left to capture. The first client also wakes it, if it slept. */
++WINPR_ATTR_NODISCARD
++static BOOL mac_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShadowClient* client)
++{
++	macShadowSubsystem* mac = (macShadowSubsystem*)subsystem;
++	WINPR_ASSERT(mac);
++	WINPR_ASSERT(client);
++
++	/* the client is remembered, not only counted: mayInteract can change until it
++	 * leaves, and the disconnect must undo exactly what is done here */
++	if (mac->resize && client->mayInteract && !mac->multimonEnabled)
+ 	{
+ 		BOOL counted = FALSE;
+ 		EnterCriticalSection(&mac->clientLock);
+@@ -2335,6 +2347,7 @@ static rdpShadowSubsystem* mac_shadow_subsystem_new(void)
+ 	mac->common.MouseEvent = mac_shadow_input_mouse_event;
+ 	mac->common.ExtendedMouseEvent = mac_shadow_input_extended_mouse_event;
+ 	mac->common.ClientConnect = mac_shadow_client_connect;
++	mac->common.AdjustMonitors = mac_shadow_adjust_monitors;
+ 	mac->common.ClientDisconnect = mac_shadow_client_disconnect;
+ #ifdef WITH_PAM
+ 	mac->common.Authenticate = mac_shadow_pam_authenticate;
+diff --git a/server/shadow/shadow_client.c b/b/server/shadow/shadow_client.c
+index f796334..531679b 100644
+--- a/server/shadow/shadow_client.c
++++ b/server/shadow/shadow_client.c
+@@ -632,6 +632,9 @@ static BOOL shadow_client_adjust_monitors(freerdp_peer* peer)
+ 	WINPR_ASSERT(client->server);
+ 	WINPR_ASSERT(client->server->surface);
+ 
++	if (client->server->subsystem && client->server->subsystem->AdjustMonitors)
++		(void)client->server->subsystem->AdjustMonitors(client->server->subsystem, client);
++
+ 	const rdpShadowSurface* surface = client->server->surface;
+ 	return shadow_monitor_layout_apply(client->server->settings, surface->width, surface->height,
+ 	                                   client->context.settings);

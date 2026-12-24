@@ -1,0 +1,185 @@
+diff --git a/server/shadow/Mac/mac_shadow.c b/b/server/shadow/Mac/mac_shadow.c
+index 26f88cd..8e9e4f9 100644
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
+@@ -2151,7 +2151,7 @@ static BOOL mac_shadow_adjust_monitors(rdpShadowSubsystem* subsystem, rdpShadowC
+ 		WLog_WARN(TAG, "  client spec[%" PRIu32 "]: x=%" PRId32 " y=%" PRId32 " w=%" PRIu32 " h=%" PRIu32 " primary=%d",
+ 		          i, specs[i].x, specs[i].y, specs[i].width, specs[i].height, specs[i].primary ? 1 : 0);
+ 	}
+-	if ((specCount > 1) &&
++	if (((specCount > 1) || ((specCount == 1) && (subsystem->numMonitors > 1))) &&
+ 	    !mac_dynlayout_matches(specs, specCount, subsystem->monitors, subsystem->numMonitors))
+ 	{
+ 		MacLayoutReq* req = calloc(1, sizeof(MacLayoutReq));
+diff --git a/server/shadow/shadow_client.c b/b/server/shadow/shadow_client.c
+index 278a320..37ece6f 100644
+--- a/server/shadow/shadow_client.c
++++ b/server/shadow/shadow_client.c
+@@ -137,6 +137,57 @@ static inline BOOL shadow_client_rdpgfx_new_surface(rdpShadowClient* client)
+ 	settings = ((rdpContext*)client)->settings;
+ 	WINPR_ASSERT(settings);
+ 
++	const UINT32 monCount = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
++	if ((monCount > 1) && (monCount <= 16))
++	{
++		INT32 minX = INT32_MAX;
++		INT32 minY = INT32_MAX;
++		for (UINT32 i = 0; i < monCount; i++)
++		{
++			const rdpMonitor* m =
++			    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, i);
++			if (m)
++			{
++				if (m->x < minX)
++					minX = m->x;
++				if (m->y < minY)
++					minY = m->y;
++			}
++		}
++
++		for (UINT32 i = 0; i < monCount; i++)
++		{
++			const rdpMonitor* m =
++			    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, i);
++			if (!m || (m->width < 1) || (m->height < 1))
++				continue;
++
++			createSurface.width = (UINT16)m->width;
++			createSurface.height = (UINT16)m->height;
++			createSurface.pixelFormat = GFX_PIXEL_FORMAT_XRGB_8888;
++			createSurface.surfaceId = client->surfaceId + (UINT16)i;
++			surfaceToOutput.outputOriginX = (UINT32)(m->x - minX);
++			surfaceToOutput.outputOriginY = (UINT32)(m->y - minY);
++			surfaceToOutput.surfaceId = createSurface.surfaceId;
++			surfaceToOutput.reserved = 0;
++
++			IFCALLRET(context->CreateSurface, error, context, &createSurface);
++			if (error)
++			{
++				WLog_ERR(TAG, "CreateSurface[%" PRIu32 "] failed with error %" PRIu32 "", i, error);
++				return FALSE;
++			}
++			IFCALLRET(context->MapSurfaceToOutput, error, context, &surfaceToOutput);
++			if (error)
++			{
++				WLog_ERR(TAG, "MapSurfaceToOutput[%" PRIu32 "] failed with error %" PRIu32 "", i,
++				         error);
++				return FALSE;
++			}
++		}
++		return TRUE;
++	}
++
+ 	WINPR_ASSERT(freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth) <= UINT16_MAX);
+ 	WINPR_ASSERT(freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight) <= UINT16_MAX);
+ 	createSurface.width = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+@@ -178,14 +229,22 @@ static inline BOOL shadow_client_rdpgfx_release_surface(rdpShadowClient* client)
+ 	context = client->rdpgfx;
+ 	WINPR_ASSERT(context);
+ 
+-	pdu.surfaceId = client->surfaceId++;
+-	IFCALLRET(context->DeleteSurface, error, context, &pdu);
++	const rdpSettings* settings = ((rdpContext*)client)->settings;
++	const UINT32 monCount = settings ? freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount) : 1;
++	const UINT16 numSurfaces = ((monCount > 1) && (monCount <= 16)) ? (UINT16)monCount : 1;
+ 
+-	if (error)
++	for (UINT16 i = 0; i < numSurfaces; i++)
+ 	{
+-		WLog_ERR(TAG, "DeleteSurface failed with error %" PRIu32 "", error);
+-		return FALSE;
++		pdu.surfaceId = client->surfaceId + i;
++		IFCALLRET(context->DeleteSurface, error, context, &pdu);
++		if (error)
++		{
++			WLog_ERR(TAG, "DeleteSurface failed with error %" PRIu32 "", error);
++			client->surfaceId += numSurfaces;
++			return FALSE;
++		}
+ 	}
++	client->surfaceId += numSurfaces;
+ 
+ 	return TRUE;
+ }
+@@ -2212,6 +2271,81 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE*
+ 	}
+ 
+ #endif
++	const UINT32 monCount = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
++	const BOOL usePerMonitor =
++	    (monCount > 1) && (monCount <= 16) && !freerdp_settings_get_bool(settings, FreeRDP_GfxH264) &&
++	    !freerdp_settings_get_bool(settings, FreeRDP_GfxAVC444) &&
++	    !freerdp_settings_get_bool(settings, FreeRDP_GfxAVC444v2);
++
++	if (usePerMonitor)
++	{
++		INT32 minX = INT32_MAX;
++		INT32 minY = INT32_MAX;
++		for (UINT32 i = 0; i < monCount; i++)
++		{
++			const rdpMonitor* m =
++			    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, i);
++			if (m)
++			{
++				if (m->x < minX)
++					minX = m->x;
++				if (m->y < minY)
++					minY = m->y;
++			}
++		}
++
++		const UINT32 bpp = FreeRDPGetBytesPerPixel(SrcFormat);
++		for (UINT32 i = 0; i < monCount; i++)
++		{
++			const rdpMonitor* m =
++			    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, i);
++			if (!m || (m->width < 1) || (m->height < 1))
++				continue;
++
++			const UINT32 mx = (UINT32)(m->x - minX);
++			const UINT32 my = (UINT32)(m->y - minY);
++			const UINT32 mw = (UINT32)m->width;
++			const UINT32 mh = (UINT32)m->height;
++
++			const UINT32 clipL = (damage->left > mx) ? damage->left : mx;
++			const UINT32 clipT = (damage->top > my) ? damage->top : my;
++			const UINT32 clipR = (damage->right < (mx + mw)) ? damage->right : (mx + mw);
++			const UINT32 clipB = (damage->bottom < (my + mh)) ? damage->bottom : (my + mh);
++			if ((clipR <= clipL) || (clipB <= clipT))
++				continue;
++
++			RDPGFX_SURFACE_COMMAND monCmd = cmd;
++			monCmd.surfaceId = client->surfaceId + (UINT16)i;
++			monCmd.left = (UINT16)(clipL - mx);
++			monCmd.top = (UINT16)(clipT - my);
++			monCmd.right = (UINT16)(clipR - mx);
++			monCmd.bottom = (UINT16)(clipB - my);
++			monCmd.width = monCmd.right - monCmd.left;
++			monCmd.height = monCmd.bottom - monCmd.top;
++
++			const BYTE* monSrc = pSrcData + (size_t)my * nSrcStep + (size_t)mx * bpp;
++			BOOL ok = TRUE;
++
++			if (freerdp_settings_get_bool(settings, FreeRDP_RemoteFxCodec) && (id != 0))
++				ok = shadow_client_send_rfx(client, monSrc, nSrcStep, SrcFormat, (UINT16)mw,
++				                            (UINT16)mh, &monCmd, &cmdstart, &cmdend);
++			else if (freerdp_settings_get_bool(settings, FreeRDP_GfxProgressive))
++				ok = shadow_client_send_progressive(client, monSrc, nSrcStep, SrcFormat,
++				                                    (UINT16)mw, (UINT16)mh, &monCmd, &cmdstart,
++				                                    &cmdend);
++			else if (freerdp_settings_get_bool(settings, FreeRDP_GfxPlanar))
++				ok = shadow_client_send_planar(client, monSrc, nSrcStep, SrcFormat, &monCmd,
++				                               &cmdstart, &cmdend);
++			else
++				ok = shadow_client_send_uncompressed(client, monSrc, nSrcStep, SrcFormat, &monCmd,
++				                                     &cmdstart, &cmdend);
++
++			if (!ok)
++				return FALSE;
++		}
++		return TRUE;
++	}
++
+ 	if (freerdp_settings_get_bool(settings, FreeRDP_RemoteFxCodec) && (id != 0))
+ 	{
+ 		/* The RFX source image dims must be those of the image pSrcData

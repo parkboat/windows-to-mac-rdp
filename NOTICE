@@ -1,0 +1,8 @@
+windows-to-mac-rdp
+This project builds upon and patches FreeRDP (https://github.com/FreeRDP/FreeRDP),
+which is licensed under the Apache License, Version 2.0.
+
+Custom modifications and additions in this repository include:
+- macOS Shadow server patches (VideoToolbox H.264 / RFX / ScreenCaptureKit / clipboard file transfer / key mapping)
+- Dynamic multi-monitor virtual display manager (CGVirtualDisplay + multi-stream capture + per-monitor GFX surfaces)
+- macOS installation, service management, and PF rate-limiting scripts

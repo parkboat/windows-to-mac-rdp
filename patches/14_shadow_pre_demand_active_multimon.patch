@@ -1,0 +1,32 @@
+diff --git a/server/shadow/shadow_client.c b/server/shadow/shadow_client.c
+index 37ece6f..d91e4a1 100644
+--- a/server/shadow/shadow_client.c
++++ b/server/shadow/shadow_client.c
+@@ -611,6 +611,26 @@ static BOOL shadow_client_capabilities(freerdp_peer* peer)
+ 	IFCALLRET(subsystem->ClientCapabilities, ret, subsystem, client);
+ 
+ 	if (!ret)
+ 		WLog_WARN(TAG, "subsystem->ClientCapabilities failed");
++	else if (subsystem->AdjustMonitors)
++	{
++		/* Sync virtual displays and client desktop dimensions before DemandActive. */
++		(void)subsystem->AdjustMonitors(subsystem, client);
++		if (client->server->surface)
++		{
++			const rdpShadowSurface* surface = client->server->surface;
++			if ((surface->width > 0) && (surface->height > 0))
++			{
++				(void)freerdp_settings_set_uint32(client->context.settings, FreeRDP_DesktopWidth,
++				                                  surface->width);
++				(void)freerdp_settings_set_uint32(client->context.settings, FreeRDP_DesktopHeight,
++				                                  surface->height);
++			}
++			if (!freerdp_settings_get_bool(client->context.settings,
++			                              FreeRDP_SupportMonitorLayoutPdu))
++				(void)shadow_monitor_layout_apply(client->server->settings, surface->width,
++				                                  surface->height, client->context.settings);
++		}
++	}
+ 
+ 	return ret;
+ }

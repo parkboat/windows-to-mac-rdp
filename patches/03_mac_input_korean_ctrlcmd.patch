@@ -1,0 +1,308 @@
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
+@@ -43,7 +43,7 @@
+ #define TAG SERVER_TAG("shadow.mac")
+ 
+ /* Frames per second asked from ScreenCaptureKit at most */
+-#define MAC_SHADOW_FPS 30
++#define MAC_SHADOW_FPS 60
+ /* how often to look for the display again after the stream ended */
+ #define MAC_SHADOW_RESTART_MS 1000
+ /* how often to look at the displays: a reconfiguration callback only reaches a
+@@ -57,4 +57,4 @@
+  * what the server sees by a round trip, and would jump back */
+-#define MAC_SHADOW_CURSOR_MS 30
++#define MAC_SHADOW_CURSOR_MS 16
+ #define MAC_SHADOW_CURSOR_QUIET_MS 500
+ /* the largest cursor sent, in points */
+@@ -126,9 +126,127 @@
+ 	MAC_VK_RIGHT_COMMAND = 0x36,
+ 	MAC_VK_RIGHT_SHIFT = 0x3C,
+ 	MAC_VK_RIGHT_OPTION = 0x3D,
+ 	MAC_VK_RIGHT_CONTROL = 0x3E,
+-	MAC_VK_FUNCTION = 0x3F
++	MAC_VK_FUNCTION = 0x3F,
++	MAC_VK_SPACE = 0x31
+ };
++
++/* Environment variables for Korean toggle and Alt/Ctrl-to-Cmd swap */
++#define MAC_SHADOW_SWAP_ALT_CMD_ENV "RDP_SWAP_ALT_CMD"
++#define MAC_SHADOW_SWAP_CTRL_CMD_ENV "RDP_SWAP_CTRL_CMD"
++#define MAC_SHADOW_KOREAN_RALT_ENV "RDP_KOREAN_RALT"
++
++static BOOL mac_shadow_env_enabled(const char* name, BOOL defaultVal)
++{
++	// NOLINTNEXTLINE(concurrency-mt-unsafe)
++	const char* val = getenv(name);
++	if (!val || (val[0] == '\0'))
++		return defaultVal;
++	return strcmp(val, "0") != 0;
++}
++
++static CGKeyCode mac_shadow_swap_ctrl_cmd_keycode(CGKeyCode keycode)
++{
++	if (mac_shadow_env_enabled(MAC_SHADOW_SWAP_ALT_CMD_ENV, TRUE))
++	{
++		switch (keycode)
++		{
++			case MAC_VK_OPTION:
++				return MAC_VK_COMMAND;
++			case MAC_VK_COMMAND:
++				return MAC_VK_OPTION;
++			default:
++				break;
++		}
++	}
++
++	if (mac_shadow_env_enabled(MAC_SHADOW_SWAP_CTRL_CMD_ENV, FALSE))
++	{
++		switch (keycode)
++		{
++			case MAC_VK_CONTROL:
++				return MAC_VK_COMMAND;
++			case MAC_VK_RIGHT_CONTROL:
++				return MAC_VK_RIGHT_COMMAND;
++			case MAC_VK_COMMAND:
++				return MAC_VK_CONTROL;
++			case MAC_VK_RIGHT_COMMAND:
++				return MAC_VK_RIGHT_CONTROL;
++			default:
++				break;
++		}
++	}
++
++	return keycode;
++}
++
++static BOOL mac_shadow_is_hangul_key(UINT16 flags, UINT8 code)
++{
++	if ((code == 0x72) || (code == 0xF2))
++		return TRUE;
++
++	if ((code == 0x38) && (flags & KBD_FLAGS_EXTENDED) &&
++	    mac_shadow_env_enabled(MAC_SHADOW_KOREAN_RALT_ENV, TRUE))
++		return TRUE;
++
++	return FALSE;
++}
++
++/* Forward declaration for posting CGEvents before mac_shadow_post definition. */
++static BOOL mac_shadow_post(CGEventRef event);
++
++/* Trigger macOS input-source switch shortcut (Ctrl + Option + Space) directly via CGEventPost. */
++static void mac_shadow_toggle_korean_input_source(macShadowSubsystem* mac)
++{
++	const CGEventFlags comboFlags = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate;
++	const CGEventFlags restoreFlags = mac ? mac->modifiers : 0;
++
++	CGEventRef ctrlDown = CGEventCreateKeyboardEvent(nullptr, MAC_VK_CONTROL, true);
++	if (ctrlDown)
++	{
++		CGEventSetType(ctrlDown, kCGEventFlagsChanged);
++		CGEventSetFlags(ctrlDown, kCGEventFlagMaskControl);
++		(void)mac_shadow_post(ctrlDown);
++	}
++
++	CGEventRef optDown = CGEventCreateKeyboardEvent(nullptr, MAC_VK_OPTION, true);
++	if (optDown)
++	{
++		CGEventSetType(optDown, kCGEventFlagsChanged);
++		CGEventSetFlags(optDown, comboFlags);
++		(void)mac_shadow_post(optDown);
++	}
++
++	CGEventRef spaceDown = CGEventCreateKeyboardEvent(nullptr, MAC_VK_SPACE, true);
++	if (spaceDown)
++	{
++		CGEventSetFlags(spaceDown, comboFlags);
++		(void)mac_shadow_post(spaceDown);
++	}
++
++	CGEventRef spaceUp = CGEventCreateKeyboardEvent(nullptr, MAC_VK_SPACE, false);
++	if (spaceUp)
++	{
++		CGEventSetFlags(spaceUp, comboFlags);
++		(void)mac_shadow_post(spaceUp);
++	}
++
++	CGEventRef optUp = CGEventCreateKeyboardEvent(nullptr, MAC_VK_OPTION, false);
++	if (optUp)
++	{
++		CGEventSetType(optUp, kCGEventFlagsChanged);
++		CGEventSetFlags(optUp, kCGEventFlagMaskControl);
++		(void)mac_shadow_post(optUp);
++	}
++
++	CGEventRef ctrlUp = CGEventCreateKeyboardEvent(nullptr, MAC_VK_CONTROL, false);
++	if (ctrlUp)
++	{
++		CGEventSetType(ctrlUp, kCGEventFlagsChanged);
++		CGEventSetFlags(ctrlUp, restoreFlags);
++		(void)mac_shadow_post(ctrlUp);
++	}
++}
+ 
+ static CGEventFlags mac_shadow_modifier_flag(CGKeyCode keycode)
+ {
+@@ -210,15 +299,53 @@
+ 	return TRUE;
+ }
+ 
++static void mac_shadow_release_modifiers(macShadowSubsystem* mac)
++{
++	static const struct
++	{
++		CGEventFlags flag;
++		CGKeyCode keycode;
++	} modifierKeys[] = {
++		{ kCGEventFlagMaskShift, MAC_VK_SHIFT },
++		{ kCGEventFlagMaskControl, MAC_VK_CONTROL },
++		{ kCGEventFlagMaskAlternate, MAC_VK_OPTION },
++		{ kCGEventFlagMaskCommand, MAC_VK_COMMAND },
++		{ kCGEventFlagMaskSecondaryFn, MAC_VK_FUNCTION },
++	};
++
++	if (!mac || (mac->modifiers == 0))
++		return;
++
++	for (size_t i = 0; i < ARRAYSIZE(modifierKeys); i++)
++	{
++		if (mac->modifiers & modifierKeys[i].flag)
++		{
++			mac->modifiers &= ~modifierKeys[i].flag;
++			CGEventRef event = CGEventCreateKeyboardEvent(nullptr, modifierKeys[i].keycode, false);
++			if (event)
++			{
++				CGEventSetType(event, kCGEventFlagsChanged);
++				CGEventSetFlags(event, mac->modifiers);
++				(void)mac_shadow_post(event);
++			}
++		}
++	}
++
++	mac->modifiers = 0;
++}
++
+ WINPR_ATTR_NODISCARD
+ static BOOL mac_shadow_input_synchronize_event(rdpShadowSubsystem* subsystem,
+                                                rdpShadowClient* client, UINT32 flags)
+ {
+ 	macShadowSubsystem* mac = (macShadowSubsystem*)subsystem;
+ 
+ 	if (!subsystem || !client)
+ 		return FALSE;
+ 
++	/* Release any held modifiers on focus reset / synchronize */
++	mac_shadow_release_modifiers(mac);
++
+ 	/* The client sends its lock keys when it connects and when it gets the
+ 	 * focus back. Caps Lock is the only one a Mac has. The events posted from
+ 	 * here carry mac->modifiers, so taking the client's state there makes the
+@@ -244,6 +371,21 @@
+ 	if (!subsystem || !client)
+ 		return FALSE;
+ 
++	/* A key is pressed unless the release flag is set; KBD_FLAGS_DOWN only
++	 * says it was down already (a repeat). */
++	const BOOL down = (flags & KBD_FLAGS_RELEASE) ? FALSE : TRUE;
++
++	/* Handle Hangul toggle key directly via Ctrl+Option+Space without posting unmapped keycode */
++	if (mac_shadow_is_hangul_key(flags, code))
++	{
++		if (down)
++		{
++			WLog_INFO(TAG, "hangul toggle: flags=0x%04x code=0x%02x", flags, code);
++			mac_shadow_toggle_korean_input_source(mac);
++		}
++		return TRUE;
++	}
++
+ 	DWORD scancode = code;
+ 	if (flags & KBD_FLAGS_EXTENDED)
+ 		scancode |= KBDEXT;
+@@ -254,30 +394,28 @@
+ 	DWORD vkcode = GetVirtualKeyCodeFromVirtualScanCode(scancode, WINPR_KBD_TYPE_IBM_ENHANCED);
+ 	if (flags & KBD_FLAGS_EXTENDED)
+ 		vkcode |= KBDEXT;
+-	const DWORD keycode = GetKeycodeFromVirtualKeyCode(vkcode, WINPR_KEYCODE_TYPE_APPLE);
++	const DWORD rawKeycode = GetKeycodeFromVirtualKeyCode(vkcode, WINPR_KEYCODE_TYPE_APPLE);
+ 
+ 	/* Apple's key code 0 is A: any other key that maps to 0 has no Mac key */
+-	if ((keycode == 0) && (vkcode != VK_KEY_A))
++	if ((rawKeycode == 0) && (vkcode != VK_KEY_A))
+ 	{
+ 		WLog_DBG(TAG, "no key for scancode 0x%04" PRIx32, scancode);
+ 		return TRUE;
+ 	}
+ 
+-	/* A key is pressed unless the release flag is set; KBD_FLAGS_DOWN only
+-	 * says it was down already (a repeat). */
+-	const BOOL down = (flags & KBD_FLAGS_RELEASE) ? FALSE : TRUE;
++	const CGKeyCode keycode = mac_shadow_swap_ctrl_cmd_keycode((CGKeyCode)rawKeycode);
+ 
+ 	if ((keycode == MAC_VK_CAPSLOCK) && !down)
+ 		return TRUE;
+ 
+-	CGEventRef event = CGEventCreateKeyboardEvent(nullptr, (CGKeyCode)keycode, down);
++	CGEventRef event = CGEventCreateKeyboardEvent(nullptr, keycode, down);
+ 	if (!event)
+ 		return FALSE;
+ 
+ 	/* Events posted from here do not move the system's modifier state, so the
+ 	 * modifiers held are tracked and set on every event, and a modifier key
+ 	 * itself becomes a flags-changed event, as from a real keyboard. */
+-	const CGEventFlags modifier = mac_shadow_modifier_flag((CGKeyCode)keycode);
++	const CGEventFlags modifier = mac_shadow_modifier_flag(keycode);
+ 	if (modifier)
+ 	{
+ 		if (down)
+@@ -601,5 +737,7 @@
+ 	for (size_t x = 0; x < count; x++)
+ 	{
+-		const CGRect rect = CGRectIntegral(CGRectIntersection(dirty[x], frameRect));
++		/* Inflate dirty rect by 8px to clear 1px selection borders and AA edges. */
++		const CGRect expanded = CGRectInset(dirty[x], -8.0, -8.0);
++		const CGRect rect = CGRectIntegral(CGRectIntersection(expanded, frameRect));
+ 		if (CGRectIsEmpty(rect))
+ 			continue;
+@@ -910,5 +1046,9 @@
+ static void mac_shadow_cursor_send_position(macShadowSubsystem* mac, UINT64 now)
+ {
++	/* Disable server-to-client cursor warps by default to prevent mouse jumping. */
++	if (!mac_shadow_env_enabled("RDP_CURSOR_SYNC_POS", FALSE))
++		return;
++
+ 	EnterCriticalSection(&mac->clientLock);
+ 	const UINT64 input = mac->pointerInput;
+ 	LeaveCriticalSection(&mac->clientLock);
+@@ -1550,10 +1690,19 @@
+ 	const BOOL audio = mac_shadow_audio_init(mac);
+ 	if (!audio)
+ 		WLog_WARN(TAG, "sound: no format to offer: no sound");
+ 
++	UINT32 captureFps = MAC_SHADOW_FPS;
++	if (subsystem->server && (subsystem->server->maxFrameRate > 0))
++	{
++		captureFps = (UINT32)subsystem->server->maxFrameRate;
++		if (captureFps > 60)
++			captureFps = 60;
++	}
++	WLog_INFO(TAG, "capture frame rate: %" PRIu32 " fps", captureFps);
++
+ 	const macCaptureConfig config = { .display = mac->display,
+ 		                              .width = mac->width,
+ 		                              .height = mac->height,
+-		                              .fps = MAC_SHADOW_FPS,
++		                              .fps = captureFps,
+ 		                              /* the clients draw the cursor */
+ 		                              .showCursor = FALSE,
+@@ -1778,6 +1926,9 @@
+ 	}
+ 	LeaveCriticalSection(&mac->clientLock);
+ 
++	/* Release any held modifier keys to prevent stuck modifiers */
++	mac_shadow_release_modifiers(mac);
++
+ 	if (restore && !MessageQueue_Post(mac->common.MsgPipe->In, nullptr, MAC_SHADOW_MSG_RESTORE_MODE,
+ 	                                  nullptr, nullptr))
+ 		WLog_WARN(TAG, "cannot ask for the display's own mode");

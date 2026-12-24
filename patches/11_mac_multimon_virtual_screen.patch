@@ -1,0 +1,36 @@
+diff --git a/server/shadow/Mac/mac_shadow.c b/b/server/shadow/Mac/mac_shadow.c
+index c5e5c75..4569b7d 100644
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
+@@ -1654,6 +1654,7 @@ static void mac_shadow_displays_changed(macShadowSubsystem* mac, BOOL* lost)
+ 		mac->config.width = vWidth;
+ 		mac->config.height = vHeight;
+ 		mac->multimonActive = TRUE;
++		subsystem->useVirtualScreen = TRUE;
+ 
+ 		EnterCriticalSection(&mac->frameLock);
+ 		if (mac->frame)
+@@ -1673,6 +1674,7 @@ static void mac_shadow_displays_changed(macShadowSubsystem* mac, BOOL* lost)
+ 	}
+ 
+ 	mac->multimonActive = FALSE;
++	subsystem->useVirtualScreen = FALSE;
+ 
+ 	memcpy(subsystem->monitors, monitors, sizeof(MONITOR_DEF) * count);
+ 	subsystem->numMonitors = count;
+@@ -1965,6 +1967,7 @@ static int mac_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
+ 		mac->height = WINPR_ASSERTING_INT_CAST(
+ 		    UINT32, subsystem->virtualScreen.bottom - subsystem->virtualScreen.top + 1);
+ 		mac->multimonActive = TRUE;
++		subsystem->useVirtualScreen = TRUE;
+ 		mac_shadow_sync_server_monitors(subsystem);
+ 		WLog_INFO(TAG, "multimon enabled: sharing %" PRIu32 " displays (%" PRIu32 "x%" PRIu32 ")",
+ 		          useCount, mac->width, mac->height);
+@@ -1972,6 +1975,7 @@ static int mac_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
+ 	else
+ 	{
+ 		mac->multimonActive = FALSE;
++		subsystem->useVirtualScreen = FALSE;
+ 		mac->capture = mac_capture_new(&mac->config);
+ 		if (!mac->capture)
+ 			return -1;

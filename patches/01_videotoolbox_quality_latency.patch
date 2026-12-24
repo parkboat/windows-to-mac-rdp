@@ -1,0 +1,22 @@
+--- a/libfreerdp/codec/h264_videotoolbox.m
++++ b/libfreerdp/codec/h264_videotoolbox.m
+@@ -899,9 +899,9 @@
+ 	/* Baseline, as OpenH264 sends: every RDP client decodes it */
+ 	(void)videotoolbox_encoder_set(enc, kVTCompressionPropertyKey_ProfileLevel,
+ 	                               kVTProfileLevel_H264_Baseline_AutoLevel, "ProfileLevel");
+ 	(void)videotoolbox_encoder_set(enc, kVTCompressionPropertyKey_MaxFrameDelayCount, 0,
+ 	                               "MaxFrameDelayCount");
+-	(void)videotoolbox_encoder_set_int(enc, kVTCompressionPropertyKey_MaxKeyFrameInterval, 30,
++	(void)videotoolbox_encoder_set_int(enc, kVTCompressionPropertyKey_MaxKeyFrameInterval, 60,
+ 	                                   "MaxKeyFrameInterval");
+ 	(void)videotoolbox_encoder_set_int(enc, kVTCompressionPropertyKey_ExpectedFrameRate,
+ 	                                   (int32_t)frameRate, "ExpectedFrameRate");
+@@ -1060,7 +1060,7 @@
+ 	const UINT32 width = (h264->width + 1) & ~1u;
+ 	const UINT32 height = (h264->height + 1) & ~1u;
+ 	const UINT32 frameRate = (h264->FrameRate > 0) ? MIN(h264->FrameRate, 1000) : 30;
+-	const UINT32 bitRate = (h264->BitRate > 0) ? h264->BitRate : 1000000;
++	const UINT32 bitRate = (h264->BitRate > 0) ? h264->BitRate : 20000000;
+ 
+ 	if (!videotoolbox_encoder_update(h264, enc, width, height, frameRate, bitRate))
+ 		return -1;

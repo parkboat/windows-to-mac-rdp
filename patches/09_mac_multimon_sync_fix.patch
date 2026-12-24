@@ -1,0 +1,134 @@
+diff --git a/server/shadow/Mac/mac_shadow.c b/b/server/shadow/Mac/mac_shadow.c
+index 974ba7a..ce59293 100644
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
+@@ -88,12 +88,6 @@ typedef struct mac_layout_req
+ 	LONG request;
+ } MacLayoutReq;
+ 
+-static void mac_layout_req_free(wMessage* msg)
+-{
+-	if (msg && msg->wParam)
+-		free(msg->wParam);
+-}
+-
+ /* Two clicks closer than this, in time and in points, make a double click */
+ #define MAC_SHADOW_CLICK_MS 500
+ #define MAC_SHADOW_CLICK_DISTANCE 4.0
+@@ -1439,6 +1433,36 @@ static void mac_shadow_multimon_on_stopped(void* context, UINT32 slotIndex)
+ 		(void)SetEvent(mac->lostEvent);
+ }
+ 
++static void mac_shadow_sync_server_monitors(rdpShadowSubsystem* subsystem)
++{
++	if (!subsystem || !subsystem->server || !subsystem->server->settings)
++		return;
++
++	const UINT32 count = MIN(subsystem->numMonitors, RDP_MAX_MONITORS);
++	if (count == 0)
++		return;
++
++	rdpMonitor monArray[RDP_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
++	BOOL hasPrimary = FALSE;
++	for (UINT32 i = 0; i < count; i++)
++	{
++		const MONITOR_DEF* m = &subsystem->monitors[i];
++		monArray[i].x = m->left;
++		monArray[i].y = m->top;
++		monArray[i].width = m->right - m->left + 1;
++		monArray[i].height = m->bottom - m->top + 1;
++		monArray[i].is_primary = ((m->flags & MONITOR_PRIMARY) != 0);
++		if (monArray[i].is_primary)
++			hasPrimary = TRUE;
++	}
++	if (!hasPrimary)
++		monArray[0].is_primary = TRUE;
++
++	if (!freerdp_settings_set_monitor_def_array_sorted(subsystem->server->settings, monArray,
++	                                                   count))
++		WLog_WARN(TAG, "failed to sync server MonitorDefArray (count=%" PRIu32 ")", count);
++}
++
+ static void mac_shadow_displays_changed(macShadowSubsystem* mac, BOOL* lost);
+ 
+ static void mac_shadow_subsystem_process_message(macShadowSubsystem* mac, wMessage* message,
+@@ -1463,13 +1487,22 @@ static void mac_shadow_subsystem_process_message(macShadowSubsystem* mac, wMessa
+ 		case MAC_SHADOW_MSG_APPLY_LAYOUT:
+ 		{
+ 			MacLayoutReq* req = (MacLayoutReq*)message->wParam;
+-			if (req && mac->vdisplay)
++			if (req)
+ 			{
+-				if (!mac_vdisplay_sync(mac->vdisplay, req->specs, req->count, mac->display))
+-					WLog_WARN(TAG, "mac_vdisplay_sync failed; keeping existing display layout");
++				const LONG reqId = req->request;
++				WLog_INFO(TAG, "applying dynamic multimon layout: %" PRIu32 " monitors",
++				          req->count);
++				if (mac->vdisplay)
++				{
++					if (!mac_vdisplay_sync(mac->vdisplay, req->specs, req->count, mac->display))
++						WLog_WARN(TAG, "mac_vdisplay_sync failed; keeping existing display layout");
++					else
++						WLog_INFO(TAG, "mac_vdisplay_sync succeeded");
++				}
+ 				mac_shadow_displays_changed(mac, lost);
+ 				mac->displaysChecked = GetTickCount64();
+-				(void)InterlockedExchange(&mac->sizeHandled, req->request);
++				free(req);
++				(void)InterlockedExchange(&mac->sizeHandled, reqId);
+ 			}
+ 			break;
+ 		}
+@@ -1630,6 +1663,8 @@ static void mac_shadow_displays_changed(macShadowSubsystem* mac, BOOL* lost)
+ 		LeaveCriticalSection(&mac->frameLock);
+ 		mac->sizeWarned = FALSE;
+ 
++		mac_shadow_sync_server_monitors(subsystem);
++
+ 		if (!shadow_screen_resize(subsystem->server->screen))
+ 			WLog_ERR(TAG, "the surface could not take the new size");
+ 
+@@ -1660,6 +1695,8 @@ static void mac_shadow_displays_changed(macShadowSubsystem* mac, BOOL* lost)
+ 	LeaveCriticalSection(&mac->frameLock);
+ 	mac->sizeWarned = FALSE;
+ 
++	mac_shadow_sync_server_monitors(subsystem);
++
+ 	if (!shadow_screen_resize(subsystem->server->screen))
+ 		WLog_ERR(TAG, "the surface could not take the new size");
+ 
+@@ -1928,6 +1965,7 @@ static int mac_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
+ 		mac->height = WINPR_ASSERTING_INT_CAST(
+ 		    UINT32, subsystem->virtualScreen.bottom - subsystem->virtualScreen.top + 1);
+ 		mac->multimonActive = TRUE;
++		mac_shadow_sync_server_monitors(subsystem);
+ 		WLog_INFO(TAG, "multimon enabled: sharing %" PRIu32 " displays (%" PRIu32 "x%" PRIu32 ")",
+ 		          useCount, mac->width, mac->height);
+ 	}
+@@ -2092,6 +2130,8 @@ static BOOL mac_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShadowCl
+ 	{
+ 		RdpMonitorSpec specs[RDP_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
+ 		const UINT32 specCount = mac_dynlayout_extract(client, specs, RDP_MAX_MONITORS);
++		WLog_INFO(TAG, "multimon client connect: extracted %" PRIu32 " monitors (current %" PRIu32 ")",
++		          specCount, subsystem->numMonitors);
+ 		if ((specCount > 1) &&
+ 		    !mac_dynlayout_matches(specs, specCount, subsystem->monitors, subsystem->numMonitors))
+ 		{
+@@ -2100,12 +2140,13 @@ static BOOL mac_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShadowCl
+ 			{
+ 				memcpy(req->specs, specs, sizeof(RdpMonitorSpec) * specCount);
+ 				req->count = specCount;
+-				req->request = InterlockedIncrement(&mac->sizeRequested);
+-				if (MessageQueue_Post(mac->common.MsgPipe->In, req, MAC_SHADOW_MSG_APPLY_LAYOUT,
+-				                      nullptr, mac_layout_req_free))
++				const LONG reqId = InterlockedIncrement(&mac->sizeRequested);
++				req->request = reqId;
++				if (MessageQueue_Post(mac->common.MsgPipe->In, nullptr, MAC_SHADOW_MSG_APPLY_LAYOUT,
++				                      req, nullptr))
+ 				{
+ 					const UINT64 end = GetTickCount64() + MAC_SHADOW_RESIZE_WAIT_MS;
+-					while ((InterlockedCompareExchange(&mac->sizeHandled, 0, 0) < req->request) &&
++					while ((InterlockedCompareExchange(&mac->sizeHandled, 0, 0) < reqId) &&
+ 					       (GetTickCount64() < end))
+ 						Sleep(10);
+ 				}

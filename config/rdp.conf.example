@@ -1,0 +1,40 @@
+# Configuration for freerdp-shadow-cli service.
+# Copy this file to config/local.conf to override defaults locally.
+
+# TCP port to listen on
+PORT=3389
+
+# Network profile: "lan" (default: rfx 30fps) or "wan" (h264 VBR 8Mbps 30fps, AVC420)
+PROFILE=lan
+
+# Video codec mode: "rfx" (GFX Progressive tiles, sharpest/fastest drag), "h264" (VideoToolbox H.264, lowest CPU), or "planar" (lossless RLE)
+CODEC_MODE=rfx
+
+# Max unacknowledged GFX frames in flight (lower reduces drag/scroll lag)
+GFX_FRAMES_IN_FLIGHT=2
+
+# Optional overrides (leave unset to use PROFILE defaults)
+FPS=30
+# CODEC_ARGS="h264:rate-control:cqp,h264:qp:14"
+# AVC444=1
+
+# Swap Left Alt and Left Command keys (1=enabled, 0=disabled)
+SWAP_ALT_CMD=1
+
+# Swap Left/Right Control and Command keys (1=enabled, 0=disabled)
+SWAP_CTRL_CMD=0
+
+# Map Right Alt / Hangul key for Korean input (1=enabled, 0=disabled)
+KOREAN_RALT=1
+
+# Authentication mode: "none" or "nla"
+AUTH_MODE=none
+
+# Path to SAM file used when AUTH_MODE=nla (relative to project root or absolute)
+SAM_FILE="config/SAM"
+
+# Multi-monitor virtual display mode: "auto" (default, virtual displays matching client monitor layout) or "off" (single primary display)
+MULTIMON=auto
+
+# Keep created virtual displays alive briefly after disconnect to speed up reconnects (1=enabled, 0=disabled)
+VDISPLAY_PERSIST=1

@@ -1,0 +1,32 @@
+diff --git a/server/shadow/Mac/mac_shadow.c b/server/shadow/Mac/mac_shadow.c
+index 8e9e4f9..a1b2c3d 100644
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
+@@ -289,6 +289,14 @@ static UINT32 mac_shadow_list_displays(MONITOR_DEF* monitors, CGDirectDisplayID*
+ 	uint32_t count = 0;
+ 
+ 	if (CGGetActiveDisplayList(ARRAYSIZE(active), active, &count) != kCGErrorSuccess)
+ 		return 0;
+ 
++	uint32_t filtered = 0;
++	for (uint32_t x = 0; x < count; x++)
++	{
++		if (!mac_vdisplay_is_removed(active[x]))
++			active[filtered++] = active[x];
++	}
++	count = filtered;
++
+ 	count = MIN(count, maxMonitors);
+@@ -1721,9 +1729,9 @@ static void mac_shadow_check_displays(macShadowSubsystem* mac, UINT64 now, BOOL*
+ 		return;
+ 	mac->displaysChecked = now;
+ 
+-	uint32_t count = 0;
++	MONITOR_DEF tmpMon[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
++	const UINT32 count = mac_shadow_list_displays(tmpMon, nullptr, nullptr, MAC_SHADOW_MAX_DISPLAYS);
+ 	const CGRect bounds = CGDisplayBounds(mac->display);
+-	if ((CGGetActiveDisplayList(0, nullptr, &count) != kCGErrorSuccess) ||
+-	    ((count == mac->common.numMonitors) && CGRectEqualToRect(bounds, mac->bounds)))
++	if ((count == 0) || ((count == mac->common.numMonitors) && CGRectEqualToRect(bounds, mac->bounds)))
+ 		return;
+ 

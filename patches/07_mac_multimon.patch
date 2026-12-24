@@ -1,0 +1,409 @@
+diff --git a/server/shadow/Mac/CMakeLists.txt b/b/server/shadow/Mac/CMakeLists.txt
+index b5bd49f..c91e315 100644
+--- a/server/shadow/Mac/CMakeLists.txt
++++ b/server/shadow/Mac/CMakeLists.txt
+@@ -36,6 +36,7 @@ endif()
+ add_compile_definitions(WITH_SHADOW_MAC)
+ add_library(
+   freerdp-shadow-subsystem-impl STATIC
++  rdp_multimon.h
+   mac_shadow.h
+   mac_shadow.c
+   mac_capture.h
+@@ -44,6 +45,12 @@ add_library(
+   mac_clipboard.m
+   mac_cursor.h
+   mac_cursor.m
++  mac_vdisplay.h
++  mac_vdisplay.m
++  mac_multimon.h
++  mac_multimon.c
++  mac_dynlayout.h
++  mac_dynlayout.c
+ )
+-set_source_files_properties(mac_capture.m mac_clipboard.m mac_cursor.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
++set_source_files_properties(mac_capture.m mac_clipboard.m mac_cursor.m mac_vdisplay.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+ target_link_libraries(freerdp-shadow-subsystem-impl PRIVATE ${LIBS})
+diff --git a/server/shadow/Mac/mac_shadow.c b/b/server/shadow/Mac/mac_shadow.c
+index 9bfcfa3..83a78aa 100644
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
+@@ -78,6 +78,21 @@
+  * number as context), and the display back to its own mode */
+ #define MAC_SHADOW_MSG_CLIENT_SIZE 2001
+ #define MAC_SHADOW_MSG_RESTORE_MODE 2002
++#define MAC_SHADOW_MSG_APPLY_LAYOUT 2003
++#define MAC_SHADOW_MSG_CLEAR_VDISPLAY 2004
++
++typedef struct mac_layout_req
++{
++	RdpMonitorSpec specs[RDP_MAX_MONITORS];
++	UINT32 count;
++	LONG request;
++} MacLayoutReq;
++
++static void mac_layout_req_free(wMessage* msg)
++{
++	if (msg && msg->wParam)
++		free(msg->wParam);
++}
+ 
+ /* Two clicks closer than this, in time and in points, make a double click */
+ #define MAC_SHADOW_CLICK_MS 500
+@@ -486,6 +501,13 @@ static BOOL mac_shadow_input_unicode_keyboard_event(rdpShadowSubsystem* subsyste
+ 
+ static CGPoint mac_shadow_point(const macShadowSubsystem* mac, UINT16 x, UINT16 y)
+ {
++	if (mac->multimonActive && mac->multimon)
++	{
++		CGPoint pt = CGPointZero;
++		mac_multimon_map_mouse(mac->multimon, x, y, &pt);
++		return pt;
++	}
++
+ 	const CGFloat scaleX = mac->bounds.size.width / (CGFloat)mac->width;
+ 	const CGFloat scaleY = mac->bounds.size.height / (CGFloat)mac->height;
+ 
+@@ -938,6 +960,23 @@ static void mac_shadow_send_frame(macShadowSubsystem* mac)
+ {
+ 	rdpShadowServer* server = mac->common.server;
+ 	rdpShadowSurface* surface = server->surface;
++
++	if (mac->multimonActive && mac->multimon)
++	{
++		if (mac_multimon_compose(mac->multimon, surface))
++		{
++			ArrayList_Lock(server->clients);
++			if (ArrayList_Count(server->clients) > 0)
++				shadow_subsystem_frame_update(&mac->common);
++			ArrayList_Unlock(server->clients);
++
++			EnterCriticalSection(&surface->lock);
++			region16_clear(&surface->invalidRegion);
++			LeaveCriticalSection(&surface->lock);
++		}
++		return;
++	}
++
+ 	REGION16 region;
+ 	region16_init(&region);
+ 
+@@ -1013,6 +1052,12 @@ out:
+ 
+ static void mac_shadow_refresh(macShadowSubsystem* mac)
+ {
++	if (mac->multimonActive && mac->multimon)
++	{
++		mac_multimon_refresh(mac->multimon);
++		return;
++	}
++
+ 	const RECTANGLE_16 all = { 0, 0, (UINT16)mac->width, (UINT16)mac->height };
+ 
+ 	EnterCriticalSection(&mac->frameLock);
+@@ -1386,6 +1431,16 @@ static void mac_shadow_mode_restore(macShadowSubsystem* mac, BOOL* lost)
+ 	}
+ }
+ 
++static void mac_shadow_multimon_on_stopped(void* context, UINT32 slotIndex)
++{
++	WINPR_UNUSED(slotIndex);
++	macShadowSubsystem* mac = (macShadowSubsystem*)context;
++	if (mac && mac->lostEvent)
++		(void)SetEvent(mac->lostEvent);
++}
++
++static void mac_shadow_displays_changed(macShadowSubsystem* mac, BOOL* lost);
++
+ static void mac_shadow_subsystem_process_message(macShadowSubsystem* mac, wMessage* message,
+                                                  BOOL* lost)
+ {
+@@ -1405,6 +1460,29 @@ static void mac_shadow_subsystem_process_message(macShadowSubsystem* mac, wMessa
+ 			mac_shadow_mode_restore(mac, lost);
+ 			break;
+ 
++		case MAC_SHADOW_MSG_APPLY_LAYOUT:
++		{
++			MacLayoutReq* req = (MacLayoutReq*)message->wParam;
++			if (req && mac->vdisplay)
++			{
++				if (!mac_vdisplay_sync(mac->vdisplay, req->specs, req->count, mac->display))
++					WLog_WARN(TAG, "mac_vdisplay_sync failed; keeping existing display layout");
++				mac_shadow_displays_changed(mac, lost);
++				mac->displaysChecked = GetTickCount64();
++				(void)InterlockedExchange(&mac->sizeHandled, req->request);
++			}
++			break;
++		}
++
++		case MAC_SHADOW_MSG_CLEAR_VDISPLAY:
++			if (mac->vdisplay)
++			{
++				mac_vdisplay_clear(mac->vdisplay);
++				mac_shadow_displays_changed(mac, lost);
++				mac->displaysChecked = GetTickCount64();
++			}
++			break;
++
+ 		default:
+ 			WLog_ERR(TAG, "Unknown message id: %" PRIu32 "", message->id);
+ 			break;
+@@ -1418,6 +1496,27 @@ static void mac_shadow_subsystem_process_message(macShadowSubsystem* mac, wMessa
+  * display to capture (the display is off, the lid is closed). */
+ static BOOL mac_shadow_capture_restart(macShadowSubsystem* mac)
+ {
++	if (mac->multimonActive && mac->multimon)
++	{
++		MONITOR_DEF monitors[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
++		CGDirectDisplayID ids[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
++		CGRect bounds[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
++		const UINT32 count = mac_shadow_list_displays(monitors, ids, bounds, MAC_SHADOW_MAX_DISPLAYS);
++		const UINT32 useCount = MIN(count, RDP_MAX_MONITORS);
++		if (useCount == 0)
++			return FALSE;
++		for (UINT32 x = 0; x < useCount; x++)
++		{
++			if (!CGDisplayIsActive(ids[x]) || CGDisplayIsAsleep(ids[x]))
++				return FALSE;
++		}
++		if (!mac_multimon_start(mac->multimon, ids, bounds, monitors, useCount, mac->config.fps,
++		                        mac->config.audio))
++			return FALSE;
++		mac_multimon_refresh(mac->multimon);
++		return TRUE;
++	}
++
+ 	/* ask Quartz first: ScreenCaptureKit would log an error on every try */
+ 	if (!CGDisplayIsActive(mac->display) || CGDisplayIsAsleep(mac->display))
+ 		return FALSE;
+@@ -1492,6 +1591,53 @@ static void mac_shadow_displays_changed(macShadowSubsystem* mac, BOOL* lost)
+ 	mac_capture_stop(mac->capture);
+ 	mac_capture_free(mac->capture);
+ 	mac->capture = nullptr;
++	if (mac->multimon)
++		mac_multimon_stop(mac->multimon);
++
++	if (mac->multimonEnabled && (count > 1) && subsystem->server &&
++	    (subsystem->server->selectedMonitor == UINT32_MAX))
++	{
++		const UINT32 useCount = MIN(count, RDP_MAX_MONITORS);
++		memcpy(subsystem->monitors, monitors, sizeof(MONITOR_DEF) * useCount);
++		subsystem->numMonitors = useCount;
++		subsystem->selectedMonitor = 0;
++		mac_shadow_set_virtual_screen(subsystem, useCount);
++
++		const UINT32 vWidth =
++		    WINPR_ASSERTING_INT_CAST(UINT32, subsystem->virtualScreen.right - subsystem->virtualScreen.left + 1);
++		const UINT32 vHeight =
++		    WINPR_ASSERTING_INT_CAST(UINT32, subsystem->virtualScreen.bottom - subsystem->virtualScreen.top + 1);
++
++		WLog_INFO(TAG,
++		          "the displays changed (multimon): sharing %" PRIu32 " displays, %" PRIu32 "x%" PRIu32
++		          " (was %" PRIu32 "x%" PRIu32 ")",
++		          useCount, vWidth, vHeight, mac->width, mac->height);
++
++		mac->display = ids[0];
++		mac->bounds = bounds[0];
++		mac->width = vWidth;
++		mac->height = vHeight;
++		mac->config.display = mac->display;
++		mac->config.width = vWidth;
++		mac->config.height = vHeight;
++		mac->multimonActive = TRUE;
++
++		EnterCriticalSection(&mac->frameLock);
++		if (mac->frame)
++			CVPixelBufferRelease(mac->frame);
++		mac->frame = nullptr;
++		region16_clear(&mac->pending);
++		LeaveCriticalSection(&mac->frameLock);
++		mac->sizeWarned = FALSE;
++
++		if (!shadow_screen_resize(subsystem->server->screen))
++			WLog_ERR(TAG, "the surface could not take the new size");
++
++		*lost = !mac_shadow_capture_restart(mac);
++		return;
++	}
++
++	mac->multimonActive = FALSE;
+ 
+ 	memcpy(subsystem->monitors, monitors, sizeof(MONITOR_DEF) * count);
+ 	subsystem->numMonitors = count;
+@@ -1750,9 +1896,39 @@ static int mac_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
+ 		                              .context = mac };
+ 	mac->config = config;
+ 
+-	mac->capture = mac_capture_new(&mac->config);
+-	if (!mac->capture)
+-		return -1;
++	{
++		// NOLINTNEXTLINE(concurrency-mt-unsafe)
++		const char* mmEnv = getenv(RDP_MULTIMON_ENV);
++		mac->multimonEnabled = (mmEnv && (strcmp(mmEnv, "auto") == 0));
++	}
++	mac->vdisplayPersist = mac_shadow_env_enabled(RDP_VDISPLAY_PERSIST_ENV, TRUE);
++	mac->vdisplay = mac_vdisplay_new();
++	mac->multimon = mac_multimon_new(subsystem, mac->frameEvent);
++	if (mac->multimon)
++		mac_multimon_set_callbacks(mac->multimon, mac_shadow_on_audio,
++		                           mac_shadow_multimon_on_stopped, mac);
++
++	if (mac->multimonEnabled && (count > 1) && subsystem->server &&
++	    (subsystem->server->selectedMonitor == UINT32_MAX) && mac->multimon)
++	{
++		const UINT32 useCount = MIN(count, RDP_MAX_MONITORS);
++		subsystem->numMonitors = useCount;
++		mac_shadow_set_virtual_screen(subsystem, useCount);
++		mac->width = WINPR_ASSERTING_INT_CAST(
++		    UINT32, subsystem->virtualScreen.right - subsystem->virtualScreen.left + 1);
++		mac->height = WINPR_ASSERTING_INT_CAST(
++		    UINT32, subsystem->virtualScreen.bottom - subsystem->virtualScreen.top + 1);
++		mac->multimonActive = TRUE;
++		WLog_INFO(TAG, "multimon enabled: sharing %" PRIu32 " displays (%" PRIu32 "x%" PRIu32 ")",
++		          useCount, mac->width, mac->height);
++	}
++	else
++	{
++		mac->multimonActive = FALSE;
++		mac->capture = mac_capture_new(&mac->config);
++		if (!mac->capture)
++			return -1;
++	}
+ 
+ 	/* without it the rest works: the clients simply get no clipboard channel */
+ 	mac->clipboard = mac_clipboard_new(subsystem->server);
+@@ -1780,6 +1956,11 @@ static int mac_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
+ 	mac_clipboard_free(mac->clipboard);
+ 	mac->clipboard = nullptr;
+ 
++	mac_multimon_free(mac->multimon);
++	mac->multimon = nullptr;
++	mac_vdisplay_free(mac->vdisplay);
++	mac->vdisplay = nullptr;
++
+ 	mac_capture_free(mac->capture);
+ 	mac->capture = nullptr;
+ 
+@@ -1814,6 +1995,8 @@ static int mac_shadow_subsystem_stop(rdpShadowSubsystem* subsystem)
+ 	}
+ 
+ 	mac_capture_stop(mac->capture);
++	if (mac->multimon)
++		mac_multimon_stop(mac->multimon);
+ 	/* the clients are about to go: the display gets its own mode again */
+ 	mac_shadow_mode_restore(mac, nullptr);
+ 	return 1;
+@@ -1895,7 +2078,36 @@ static BOOL mac_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShadowCl
+ 
+ 	/* the client is remembered, not only counted: mayInteract can change until it
+ 	 * leaves, and the disconnect must undo exactly what is done here */
+-	if (mac->resize && client->mayInteract)
++	if (mac->multimonEnabled && client->mayInteract && mac->vdisplay && subsystem->server &&
++	    (subsystem->server->selectedMonitor == UINT32_MAX))
++	{
++		RdpMonitorSpec specs[RDP_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
++		const UINT32 specCount = mac_dynlayout_extract(client, specs, RDP_MAX_MONITORS);
++		if ((specCount > 1) &&
++		    !mac_dynlayout_matches(specs, specCount, subsystem->monitors, subsystem->numMonitors))
++		{
++			MacLayoutReq* req = calloc(1, sizeof(MacLayoutReq));
++			if (req)
++			{
++				memcpy(req->specs, specs, sizeof(RdpMonitorSpec) * specCount);
++				req->count = specCount;
++				req->request = InterlockedIncrement(&mac->sizeRequested);
++				if (MessageQueue_Post(mac->common.MsgPipe->In, req, MAC_SHADOW_MSG_APPLY_LAYOUT,
++				                      nullptr, mac_layout_req_free))
++				{
++					const UINT64 end = GetTickCount64() + MAC_SHADOW_RESIZE_WAIT_MS;
++					while ((InterlockedCompareExchange(&mac->sizeHandled, 0, 0) < req->request) &&
++					       (GetTickCount64() < end))
++						Sleep(10);
++				}
++				else
++				{
++					free(req);
++				}
++			}
++		}
++	}
++	else if (mac->resize && client->mayInteract)
+ 	{
+ 		BOOL counted = FALSE;
+ 		EnterCriticalSection(&mac->clientLock);
+@@ -1941,11 +2153,16 @@ static void mac_shadow_client_disconnect(rdpShadowSubsystem* subsystem, rdpShado
+ 	WINPR_ASSERT(client);
+ 
+ 	BOOL restore = FALSE;
++	BOOL noClients = FALSE;
+ 	EnterCriticalSection(&mac->clientLock);
+-	if ((mac->clients > 0) && (--mac->clients == 0) && (mac->awake != kIOPMNullAssertionID))
++	if ((mac->clients > 0) && (--mac->clients == 0))
+ 	{
+-		(void)IOPMAssertionRelease(mac->awake);
+-		mac->awake = kIOPMNullAssertionID;
++		noClients = TRUE;
++		if (mac->awake != kIOPMNullAssertionID)
++		{
++			(void)IOPMAssertionRelease(mac->awake);
++			mac->awake = kIOPMNullAssertionID;
++		}
+ 	}
+ 	if (mac->resize)
+ 	{
+@@ -1968,6 +2185,12 @@ static void mac_shadow_client_disconnect(rdpShadowSubsystem* subsystem, rdpShado
+ 	if (restore && !MessageQueue_Post(mac->common.MsgPipe->In, nullptr, MAC_SHADOW_MSG_RESTORE_MODE,
+ 	                                  nullptr, nullptr))
+ 		WLog_WARN(TAG, "cannot ask for the display's own mode");
++
++	if (noClients && mac->multimonEnabled && !mac->vdisplayPersist && mac->vdisplay)
++	{
++		(void)MessageQueue_Post(mac->common.MsgPipe->In, nullptr, MAC_SHADOW_MSG_CLEAR_VDISPLAY,
++		                        nullptr, nullptr);
++	}
+ }
+ 
+ WINPR_ATTR_NODISCARD
+@@ -1986,7 +2209,12 @@ static int mac_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
+ 		return -1;
+ 	}
+ 
+-	if (!mac_capture_start(mac->capture))
++	if (mac->multimonActive)
++	{
++		if (!mac_shadow_capture_restart(mac))
++			WLog_WARN(TAG, "multimon capture start deferred until displays are ready");
++	}
++	else if (!mac_capture_start(mac->capture))
+ 	{
+ 		(void)mac_shadow_subsystem_stop(subsystem);
+ 		return -1;
+diff --git a/server/shadow/Mac/mac_shadow.h b/b/server/shadow/Mac/mac_shadow.h
+index 9951969..e005ee2 100644
+--- a/server/shadow/Mac/mac_shadow.h
++++ b/server/shadow/Mac/mac_shadow.h
+@@ -38,6 +38,9 @@ typedef struct mac_shadow_subsystem macShadowSubsystem;
+ #include "mac_capture.h"
+ #include "mac_clipboard.h"
+ #include "mac_cursor.h"
++#include "mac_vdisplay.h"
++#include "mac_multimon.h"
++#include "mac_dynlayout.h"
+ 
+ #define MAC_SHADOW_MAX_DISPLAYS 16
+ 
+@@ -124,6 +127,13 @@ struct mac_shadow_subsystem
+ 	/* the size requests posted to the subsystem thread, and the last one it handled */
+ 	volatile LONG sizeRequested;
+ 	volatile LONG sizeHandled;
++
++	/* dynamic multi-monitor and virtual display support */
++	MacVDisplayMgr *vdisplay;
++	MacMultiMon *multimon;
++	BOOL multimonEnabled;
++	BOOL multimonActive;
++	BOOL vdisplayPersist;
+ };
+ 
+ #endif /* FREERDP_SERVER_SHADOW_MAC_SHADOW_H */

@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS LaunchAgent template for com.windows-to-mac-rdp.shadow.
+  Replace __ROOT_DIR__ with the absolute path to this repository, then copy to:
+    ~/Library/LaunchAgents/com.windows-to-mac-rdp.shadow.plist
+  Load with:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.windows-to-mac-rdp.shadow.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.windows-to-mac-rdp.shadow</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__ROOT_DIR__/scripts/service.sh</string>
+    <string>run</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__ROOT_DIR__</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>__ROOT_DIR__/logs/launchd.stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__ROOT_DIR__/logs/launchd.stderr.log</string>
+</dict>
+</plist>

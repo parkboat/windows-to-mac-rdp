@@ -1,0 +1,20 @@
+diff --git a/server/shadow/Mac/mac_shadow.c b/server/shadow/Mac/mac_shadow.c
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
+@@ -1559,6 +1559,8 @@
+  * display to capture (the display is off, the lid is closed). */
+ static BOOL mac_shadow_capture_restart(macShadowSubsystem* mac)
+ {
++	mac_vdisplay_refresh_list();
++
+ 	if (mac->multimonActive && mac->multimon)
+ 	{
+ 		/* same layout: only the streams that are missing, the others go on */
+@@ -1640,6 +1642,7 @@
+ 	CGDirectDisplayID ids[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
+ 	CGRect bounds[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
+ 
++	mac_vdisplay_refresh_list();
+ 	const UINT32 count = mac_shadow_list_displays(monitors, ids, bounds, MAC_SHADOW_MAX_DISPLAYS);
+ 	if (count == 0)
+ 		return;

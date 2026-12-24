@@ -1,0 +1,86 @@
+diff --git a/server/shadow/Mac/mac_shadow.c b/server/shadow/Mac/mac_shadow.c
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
+@@ -73,6 +73,8 @@
+ /* how long a client that connects waits for the display to take its size, so that
+  * it starts with that size instead of being resized right after */
+ #define MAC_SHADOW_RESIZE_WAIT_MS 3000
++/* the same for the virtual displays of a multi-monitor client, with one more try */
++#define MAC_SHADOW_LAYOUT_WAIT_MS 8000
+ 
+ /* messages to the subsystem thread: a client size (wParam x lParam, the request
+  * number as context), and the display back to its own mode */
+@@ -506,8 +508,13 @@
+ 	if (mac->multimonActive && mac->multimon)
+ 	{
+ 		CGPoint pt = CGPointZero;
+-		mac_multimon_map_mouse(mac->multimon, x, y, &pt);
+-		return pt;
++		if (mac_multimon_map_mouse(mac->multimon, x, y, &pt))
++			return pt;
++
++		/* nothing is captured right now: stay on the main display */
++		return CGPointMake(
++		    mac->bounds.origin.x + MIN((CGFloat)x, MAX(mac->bounds.size.width - 1.0, 0.0)),
++		    mac->bounds.origin.y + MIN((CGFloat)y, MAX(mac->bounds.size.height - 1.0, 0.0)));
+ 	}
+ 
+ 	const CGFloat scaleX = mac->bounds.size.width / (CGFloat)mac->width;
+@@ -1508,7 +1515,16 @@
+ 				          req->count);
+ 				if (mac->vdisplay)
+ 				{
+-					if (!mac_vdisplay_sync(mac->vdisplay, req->specs, req->count, mac->display))
++					BOOL synced =
++					    mac_vdisplay_sync(mac->vdisplay, req->specs, req->count, mac->display);
++					if (!synced)
++					{
++						/* the display shared can have gone while a virtual one was added */
++						WLog_WARN(TAG, "mac_vdisplay_sync failed; trying again with the main display");
++						synced = mac_vdisplay_sync(mac->vdisplay, req->specs, req->count,
++						                           CGMainDisplayID());
++					}
++					if (!synced)
+ 						WLog_WARN(TAG, "mac_vdisplay_sync failed; keeping existing display layout");
+ 					else
+ 						WLog_INFO(TAG, "mac_vdisplay_sync succeeded");
+@@ -1545,6 +1561,15 @@
+ {
+ 	if (mac->multimonActive && mac->multimon)
+ 	{
++		/* same layout: only the streams that are missing, the others go on */
++		if (mac_multimon_is_started(mac->multimon))
++		{
++			const BOOL all = mac_multimon_retry(mac->multimon);
++			if (all)
++				mac_multimon_refresh(mac->multimon);
++			return all;
++		}
++
+ 		MONITOR_DEF monitors[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
+ 		CGDirectDisplayID ids[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
+ 		CGRect bounds[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
+@@ -1557,11 +1582,10 @@
+ 			if (!CGDisplayIsActive(ids[x]) || CGDisplayIsAsleep(ids[x]))
+ 				return FALSE;
+ 		}
+-		if (!mac_multimon_start(mac->multimon, ids, bounds, monitors, useCount, mac->config.fps,
+-		                        mac->config.audio))
+-			return FALSE;
++		const BOOL all = mac_multimon_start(mac->multimon, ids, bounds, monitors, useCount,
++		                                    mac->config.fps, mac->config.audio);
+ 		mac_multimon_refresh(mac->multimon);
+-		return TRUE;
++		return all;
+ 	}
+ 
+ 	/* ask Quartz first: ScreenCaptureKit would log an error on every try */
+@@ -2172,7 +2196,7 @@
+ 			if (MessageQueue_Post(mac->common.MsgPipe->In, nullptr, MAC_SHADOW_MSG_APPLY_LAYOUT,
+ 			                      req, nullptr))
+ 			{
+-				const UINT64 end = GetTickCount64() + 4000;
++				const UINT64 end = GetTickCount64() + MAC_SHADOW_LAYOUT_WAIT_MS;
+ 				while ((InterlockedCompareExchange(&mac->sizeHandled, 0, 0) < reqId) &&
+ 				       (GetTickCount64() < end))
+ 					Sleep(10);

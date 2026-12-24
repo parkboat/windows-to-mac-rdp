@@ -1,0 +1,30 @@
+--- a/server/shadow/Mac/mac_capture.m
++++ b/server/shadow/Mac/mac_capture.m
+@@ -316,7 +316,7 @@
+ 		streamConfig.showsCursor = config->showCursor;
+ 		/* the subsystem keeps the newest frame until it was sent: leave
+ 		 * ScreenCaptureKit enough buffers to go on */
+-		streamConfig.queueDepth = 5;
++		streamConfig.queueDepth = 3;
+ 
+ 		if (config->audio)
+ 		{
+--- a/cmake/DetectIntrinsicSupport.cmake
++++ b/cmake/DetectIntrinsicSupport.cmake
+@@ -28,6 +28,6 @@
+   set(SSE_X86_LIST "i686;x86")
+   set(SSE_LIST "x86_64;ia64;x64;amd64;ia64;em64t;${SSE_X86_LIST}")
+-  set(NEON_LIST "arm;armv7;armv8b;armv8l;aarch64")
++  set(NEON_LIST "arm;armv7;armv8b;armv8l;aarch64;arm64")
+   set(SUPPORTED_INTRINSICS_LIST "neon;sse2;sse3;ssse3;sse4.1;sse4.2;avx2")
+ 
+   string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" SYSTEM_PROCESSOR)
+@@ -99,7 +99,7 @@
+         if(MSVC)
+           set(SIMD_LINK_ARG "/arch:VFPv4")
+         elseif("${CMAKE_C_COMPILER_ID}" IN_LIST GCC_CLANG_NAMES)
+-          if("${SYSTEM_PROCESSOR}" STREQUAL "aarch64")
++          if("${SYSTEM_PROCESSOR}" STREQUAL "aarch64" OR "${SYSTEM_PROCESSOR}" STREQUAL "arm64" OR (APPLE AND HAVE_NEON))
+             set(SIMD_LINK_ARG "ignore")
+           else()
+             set(SIMD_LINK_ARG "-mfpu=neon")
