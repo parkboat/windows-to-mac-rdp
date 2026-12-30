@@ -8,7 +8,11 @@ pid/
 *.a
 *.dylib
 .env
-config/local.conf
-config/SAM
+.env.*
+config/local.conf*
+config/SAM*
+*.key
+*.pem
+*.log
 refs/
 .tmp_*
