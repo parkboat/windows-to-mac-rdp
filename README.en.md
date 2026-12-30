@@ -1,13 +1,13 @@
 # windows-to-mac-rdp
 
 ![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(arm64)-000000?logo=apple)
-![FreeRDP](https://img.shields.io/badge/FreeRDP-3.x%20Custom-0078D4)
+![FreeRDP](https://img.shields.io/badge/FreeRDP-3.35.1--dev0%20Custom-0078D4)
 ![Client](https://img.shields.io/badge/Client-Windows%20mstsc-0078D6?logo=windows)
 ![License](https://img.shields.io/badge/License-Apache--2.0-green)
 
 [한국어](README.md) | **English**
 
-A custom FreeRDP 3.x RDP server for connecting from Windows Remote Desktop (`mstsc`) to Apple Silicon (`arm64`) macOS,  
+A custom RDP server based on FreeRDP `3.35.1-dev0` (commit [`8f9b706`](https://github.com/FreeRDP/FreeRDP/commit/8f9b706b36396b012128da5f82bdd4ef53b8a658)) for connecting from Windows Remote Desktop (`mstsc`) to Apple Silicon (`arm64`) macOS,  
 built for **low latency, sharp text, and dynamic multi-monitor** support.
 
 ## Table of Contents
@@ -206,5 +206,5 @@ sudo pfctl -a com.apple/rdp_ratelimit -F all
 
 ## License
 
-- This project is built upon [FreeRDP 3.x](https://github.com/FreeRDP/FreeRDP) (Apache License 2.0) with custom macOS Shadow server patches and dynamic virtual multi-monitor modules.
+- This project is built upon [FreeRDP](https://github.com/FreeRDP/FreeRDP) `3.35.1-dev0` (commit [`8f9b706`](https://github.com/FreeRDP/FreeRDP/commit/8f9b706b36396b012128da5f82bdd4ef53b8a658), Apache License 2.0) with custom macOS Shadow server patches and dynamic virtual multi-monitor modules.
 - See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.

@@ -1,14 +1,14 @@
 # windows-to-mac-rdp
 
 ![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(arm64)-000000?logo=apple)
-![FreeRDP](https://img.shields.io/badge/FreeRDP-3.x%20Custom-0078D4)
+![FreeRDP](https://img.shields.io/badge/FreeRDP-3.35.1--dev0%20Custom-0078D4)
 ![Client](https://img.shields.io/badge/Client-Windows%20mstsc-0078D6?logo=windows)
 ![License](https://img.shields.io/badge/License-Apache--2.0-green)
 
 **한국어** | [English](README.en.md)
 
 Windows 기본 원격 데스크톱(`mstsc`)에서 Apple Silicon(arm64) macOS로 접속하는  
-**저지연 · 고화질 · 동적 다중 모니터** FreeRDP 3.x 커스텀 RDP 서버 프로젝트입니다.
+**저지연 · 고화질 · 동적 다중 모니터** FreeRDP `3.35.1-dev0` (커밋 [`8f9b706`](https://github.com/FreeRDP/FreeRDP/commit/8f9b706b36396b012128da5f82bdd4ef53b8a658)) 기반 커스텀 RDP 서버 프로젝트입니다.
 
 ## 목차
 
@@ -206,5 +206,5 @@ sudo pfctl -a com.apple/rdp_ratelimit -F all
 
 ## 라이선스
 
-- 본 프로젝트는 [FreeRDP 3.x](https://github.com/FreeRDP/FreeRDP) (Apache License 2.0)를 기반으로 macOS Shadow 서버 패치 및 가상 다중 모니터 모듈을 추가한 프로젝트입니다.
+- 본 프로젝트는 [FreeRDP](https://github.com/FreeRDP/FreeRDP) `3.35.1-dev0` (커밋 [`8f9b706`](https://github.com/FreeRDP/FreeRDP/commit/8f9b706b36396b012128da5f82bdd4ef53b8a658), Apache License 2.0)을 기반으로 macOS Shadow 서버 패치 및 가상 다중 모니터 모듈을 추가한 프로젝트입니다.
 - 자세한 내용은 [LICENSE](LICENSE) 및 [NOTICE](NOTICE)를 참고하세요.
