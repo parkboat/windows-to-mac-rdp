@@ -10,6 +10,10 @@
 Windows 기본 원격 데스크톱(`mstsc`)에서 Apple Silicon(arm64) macOS로 접속하는  
 **저지연 · 고화질 · 동적 다중 모니터** FreeRDP `3.35.1-dev0` (커밋 [`8f9b706`](https://github.com/FreeRDP/FreeRDP/commit/8f9b706b36396b012128da5f82bdd4ef53b8a658)) 기반 커스텀 RDP 서버 프로젝트입니다.
 
+![Windows mstsc로 접속한 macOS 데스크톱](docs/images/screenshot.jpg)
+
+*Windows 원격 데스크톱(`mstsc`) 전체 화면으로 macOS에 접속한 모습*
+
 ## 목차
 
 - [주요 기능](#주요-기능)

@@ -10,6 +10,10 @@
 A custom RDP server based on FreeRDP `3.35.1-dev0` (commit [`8f9b706`](https://github.com/FreeRDP/FreeRDP/commit/8f9b706b36396b012128da5f82bdd4ef53b8a658)) for connecting from Windows Remote Desktop (`mstsc`) to Apple Silicon (`arm64`) macOS,  
 built for **low latency, sharp text, and dynamic multi-monitor** support.
 
+![macOS desktop in Windows mstsc](docs/images/screenshot.jpg)
+
+*macOS desktop in a full-screen Windows Remote Desktop (`mstsc`) session*
+
 ## Table of Contents
 
 - [Features](#features)
