@@ -27,8 +27,8 @@ SWAP_CTRL_CMD=0
 # Map Right Alt / Hangul key for Korean input (1=enabled, 0=disabled)
 KOREAN_RALT=1
 
-# Authentication mode: "none" or "nla"
-AUTH_MODE=none
+# Authentication mode: "nla" (default, run ./scripts/setup_nla.sh to create the account) or "none" (no password, trusted test networks only)
+AUTH_MODE=nla
 
 # Path to SAM file used when AUTH_MODE=nla (relative to project root or absolute)
 SAM_FILE="config/SAM"

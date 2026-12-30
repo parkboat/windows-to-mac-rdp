@@ -56,7 +56,7 @@ cmd_status() {
     active_conf="$EXAMPLE_CONF"
   fi
 
-  local port="3389" profile="lan" codec_mode="rfx" fps="30" auth_mode="none" multimon="off"
+  local port="3389" profile="lan" codec_mode="rfx" fps="30" auth_mode="nla" multimon="off"
   if [ -f "$active_conf" ]; then
     # shellcheck disable=SC1090
     source "$active_conf"
@@ -64,7 +64,7 @@ cmd_status() {
     profile="${PROFILE:-lan}"
     codec_mode="${CODEC_MODE:-rfx}"
     fps="${FPS:-30}"
-    auth_mode="${AUTH_MODE:-none}"
+    auth_mode="${AUTH_MODE:-nla}"
     multimon="${MULTIMON:-off}"
   fi
 

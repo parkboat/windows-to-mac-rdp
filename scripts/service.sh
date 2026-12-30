@@ -64,7 +64,7 @@ load_config() {
   SWAP_ALT_CMD="${SWAP_ALT_CMD:-1}"
   SWAP_CTRL_CMD="${SWAP_CTRL_CMD:-0}"
   KOREAN_RALT="${KOREAN_RALT:-1}"
-  AUTH_MODE="${AUTH_MODE:-none}"
+  AUTH_MODE="${AUTH_MODE:-nla}"
   SAM_FILE="${SAM_FILE:-config/SAM}"
   MULTIMON="${MULTIMON:-off}"
   case "$MULTIMON" in
