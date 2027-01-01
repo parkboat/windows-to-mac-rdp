@@ -1,0 +1,207 @@
+diff --git a/server/shadow/Mac/mac_shadow.c b/server/shadow/Mac/mac_shadow.c
+index bab44db..5843301 100644
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
+@@ -94,22 +94,18 @@ typedef struct mac_layout_req
+ #define MAC_SHADOW_CLICK_MS 500
+ #define MAC_SHADOW_CLICK_DISTANCE 4.0
+ 
+-/* What the clients hear: 48 kHz, 2 channels, 16 bits, the format
+- * ScreenCaptureKit is asked for. The build may have no resampler, so every
+- * format offered has that rate and channel count, and 16 bits a sample:
+- * rdpsnd sizes its buffers from the bits and channels of the first one. Opus
+- * first, so that a client that has it takes it (96 kbit/s instead of
+- * 1.5 Mbit/s for PCM). Its block alignment is 1: rdpsnd pads every wave to
+- * a multiple of it with zeros, and an Opus packet with zeros after it no
+- * longer decodes. */
+-#define MAC_AUDIO_RATE 48000
++/* What the clients hear: 44.1 kHz, 2 channels, 16 bits. mstsc takes 48 kHz as well, but falls
++ * further and further behind with it. ScreenCaptureKit has no 44.1 kHz and the build may have no
++ * resampler, so the sound is captured in 48 kHz and converted here. rdpsnd sizes its buffers from
++ * the bits and channels of the first format. */
++#define MAC_CAPTURE_AUDIO_RATE 48000
++#define MAC_AUDIO_RATE 44100
+ #define MAC_AUDIO_CHANNELS 2
+ #define MAC_AUDIO_FRAME_BYTES (MAC_AUDIO_CHANNELS * 2)
+ /* samples are sent in messages of 20 ms */
+ #define MAC_AUDIO_MESSAGE_FRAMES (MAC_AUDIO_RATE / 50)
+ 
+ static const AUDIO_FORMAT mac_audio_offered_formats[] = {
+-	{ WAVE_FORMAT_OPUS, MAC_AUDIO_CHANNELS, MAC_AUDIO_RATE, 12000, 1, 16, 0, nullptr },
+ 	{ WAVE_FORMAT_PCM, MAC_AUDIO_CHANNELS, MAC_AUDIO_RATE, (MAC_AUDIO_RATE * MAC_AUDIO_FRAME_BYTES),
+ 	  MAC_AUDIO_FRAME_BYTES, 16, 0, nullptr },
+ };
+@@ -827,6 +823,68 @@ static void mac_shadow_on_stopped(void* context)
+ 	(void)SetEvent(mac->lostEvent);
+ }
+ 
++/* --- resampler: 48000 Hz to 44100 Hz (160 in, 147 out) --- */
++#define MAC_RS_UP 147
++#define MAC_RS_DOWN 160
++#define MAC_RS_TAPS 64
++
++typedef struct
++{
++	float taps[MAC_RS_UP][MAC_RS_TAPS];
++	float ring[MAC_RS_TAPS * 2][2]; /* every frame twice, so that the newest ones are in a row */
++	UINT32 pos;
++	UINT32 phase;
++} MacResampler;
++
++static void mac_resampler_init(MacResampler* rs)
++{
++	const double pi = 3.14159265358979323846;
++	const double cutoff = 0.92 * MAC_RS_UP / MAC_RS_DOWN; /* 20.3 kHz */
++	memset(rs, 0, sizeof(*rs));
++	for (UINT32 p = 0; p < MAC_RS_UP; p++)
++	{
++		double sum = 0.0;
++		double taps[MAC_RS_TAPS];
++		const double centre = MAC_RS_TAPS / 2.0 - 1.0 + (double)p / MAC_RS_UP;
++		for (UINT32 k = 0; k < MAC_RS_TAPS; k++)
++		{
++			const double d = (double)k - centre;
++			const double w = d / (MAC_RS_TAPS / 2.0);
++			const double window =
++			    (fabs(w) >= 1.0) ? 0.0 : 0.42 + 0.5 * cos(pi * w) + 0.08 * cos(2.0 * pi * w);
++			const double x = pi * cutoff * d;
++			taps[k] = ((fabs(x) < 1e-9) ? 1.0 : sin(x) / x) * window;
++			sum += taps[k];
++		}
++		for (UINT32 k = 0; k < MAC_RS_TAPS; k++)
++			rs->taps[p][k] = (float)(taps[k] / sum);
++	}
++}
++
++/* Takes one frame, writes the frame it completes: FALSE when there is none */
++static BOOL mac_resampler_push(MacResampler* rs, const float in[2], float out[2])
++{
++	for (UINT32 c = 0; c < 2; c++)
++		rs->ring[rs->pos][c] = rs->ring[rs->pos + MAC_RS_TAPS][c] = in[c];
++	rs->pos = (rs->pos + 1) % MAC_RS_TAPS;
++
++	const BOOL ready = rs->phase < MAC_RS_UP;
++	if (ready)
++	{
++		const float* taps = rs->taps[rs->phase];
++		out[0] = out[1] = 0.0f;
++		for (UINT32 k = 0; k < MAC_RS_TAPS; k++)
++		{
++			out[0] += taps[k] * rs->ring[rs->pos + k][0];
++			out[1] += taps[k] * rs->ring[rs->pos + k][1];
++		}
++		rs->phase += MAC_RS_DOWN;
++	}
++	rs->phase -= MAC_RS_UP;
++	return ready;
++}
++/* --- end of resampler --- */
++
+ static void mac_shadow_audio_msg_free(WINPR_ATTR_UNUSED UINT32 id, SHADOW_MSG_OUT* msg)
+ {
+ 	SHADOW_MSG_OUT_AUDIO_OUT_SAMPLES* samples = (SHADOW_MSG_OUT_AUDIO_OUT_SAMPLES*)msg;
+@@ -884,7 +942,7 @@ static void mac_shadow_on_audio(void* context, const float* samples, size_t fram
+ 	macShadowSubsystem* mac = (macShadowSubsystem*)context;
+ 	WINPR_ASSERT(mac);
+ 
+-	if ((channels != MAC_AUDIO_CHANNELS) || (rate != MAC_AUDIO_RATE))
++	if ((channels != MAC_AUDIO_CHANNELS) || (rate != MAC_CAPTURE_AUDIO_RATE))
+ 	{
+ 		WLog_DBG(TAG, "sound in %" PRIu32 " Hz, %" PRIu32 " channels, not what was asked: dropped",
+ 		         rate, channels);
+@@ -914,11 +972,14 @@ static void mac_shadow_on_audio(void* context, const float* samples, size_t fram
+ 	wStream* s = mac->audioStream;
+ 	for (size_t f = 0; f < frames; f++)
+ 	{
++		float out[MAC_AUDIO_CHANNELS] = { 0.0f, 0.0f };
++		if (!mac_resampler_push(mac->audioResampler, &samples[f * channels], out))
++			continue;
++
+ 		for (UINT32 c = 0; c < channels; c++)
+ 		{
+-			const float value = samples[f * channels + c];
+-			mac->audioPeak = MAX(mac->audioPeak, fabsf(value));
+-			Stream_Write_INT16(s, mac_shadow_audio_sample(value));
++			mac->audioPeak = MAX(mac->audioPeak, fabsf(out[c]));
++			Stream_Write_INT16(s, mac_shadow_audio_sample(out[c]));
+ 		}
+ 
+ 		if (Stream_GetPosition(s) >= MAC_AUDIO_MESSAGE_FRAMES * MAC_AUDIO_FRAME_BYTES)
+@@ -941,8 +1002,13 @@ static BOOL mac_shadow_audio_init(macShadowSubsystem* mac)
+ 	}
+ 
+ 	mac->audioStream = Stream_New(nullptr, MAC_AUDIO_MESSAGE_FRAMES * MAC_AUDIO_FRAME_BYTES);
+-	if (!mac->audioStream || (count == 0))
++	mac->audioResampler = calloc(1, sizeof(MacResampler));
++	if (mac->audioResampler)
++		mac_resampler_init(mac->audioResampler);
++	if (!mac->audioStream || !mac->audioResampler || (count == 0))
+ 	{
++		free(mac->audioResampler);
++		mac->audioResampler = nullptr;
+ 		Stream_Free(mac->audioStream, TRUE);
+ 		mac->audioStream = nullptr;
+ 		audio_formats_free(formats, ARRAYSIZE(mac_audio_offered_formats));
+@@ -959,6 +1025,8 @@ static void mac_shadow_audio_uninit(macShadowSubsystem* mac)
+ 	audio_formats_free(mac->common.rdpsndFormats, mac->common.nRdpsndFormats);
+ 	mac->common.rdpsndFormats = nullptr;
+ 	mac->common.nRdpsndFormats = 0;
++	free(mac->audioResampler);
++	mac->audioResampler = nullptr;
+ 	Stream_Free(mac->audioStream, TRUE);
+ 	mac->audioStream = nullptr;
+ }
+@@ -1977,7 +2045,7 @@ static int mac_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
+ 		                              /* the clients draw the cursor */
+ 		                              .showCursor = FALSE,
+ 		                              .audio = audio,
+-		                              .audioRate = MAC_AUDIO_RATE,
++		                              .audioRate = MAC_CAPTURE_AUDIO_RATE,
+ 		                              .audioChannels = MAC_AUDIO_CHANNELS,
+ 		                              .onFrame = mac_shadow_on_frame,
+ 		                              .onAudio = audio ? mac_shadow_on_audio : nullptr,
+diff --git a/server/shadow/Mac/mac_shadow.h b/server/shadow/Mac/mac_shadow.h
+index e005ee2..270bfca 100644
+--- a/server/shadow/Mac/mac_shadow.h
++++ b/server/shadow/Mac/mac_shadow.h
+@@ -87,6 +87,7 @@ struct mac_shadow_subsystem
+ 
+ 	/* sound: samples gathered into messages of 20 ms */
+ 	wStream *audioStream;
++	void *audioResampler; /* to the rate the clients get */
+ 
+ 	/* sound statistics, logged every few seconds at debug level */
+ 	UINT64 audioFrames;
+diff --git a/server/shadow/shadow_rdpsnd.c b/server/shadow/shadow_rdpsnd.c
+index 8c27703..0ddb0f5 100644
+--- a/server/shadow/shadow_rdpsnd.c
++++ b/server/shadow/shadow_rdpsnd.c
+@@ -42,7 +42,7 @@
+ #define SOUND_LAG_MARGIN_MS 100u  /* and get this far below the limit */
+ #define SOUND_LAG_MAX_MS 30000u   /* more than that is not a delay but a wrong timestamp */
+ #define SOUND_LAG_WINDOW_MS 1000u /* the smallest delay in this time counts: no single late packet */
+-#define SOUND_SILENCE_MS 500u     /* silence that is still sent, so that no sound is cut off */
++#define SOUND_SILENCE_MS 1000u     /* silence that is still sent, so that no sound is cut off */
+ #define SOUND_RESET_MS 10000u     /* the client is made to drop its buffer at most this often */
+ #define SOUND_STATS_MS 30000u     /* how often the numbers are logged while sound is sent */
+ #define SOUND_BLOCKS 2048u        /* blocks remembered: 40 s of 20 ms */
+@@ -124,7 +124,6 @@ static BOOL sound_lag_reset(ShadowSoundLag* lag, UINT64 now)
+ 	lag->playing = FALSE;
+ 	lag->resetAt = now;
+ 	lag->playEnd = 0;
+-	lag->statsStart = 0;
+ 	return TRUE;
+ }
+ 
+@@ -302,9 +301,9 @@ static void rdpsnd_activated(RdpsndServerContext* context)
+ 			if (audio_format_compatible(&context->server_formats[j], &context->client_formats[i]))
+ 			{
+ 				const UINT rc = context->SelectFormat(context, WINPR_ASSERTING_INT_CAST(UINT16, i));
+-				WLog_WARN(TAG, "sound: format %s, client version %" PRIu16 ", quality mode %" PRIu16,
++				WLog_WARN(TAG, "sound: format %s, %" PRIu32 " Hz, client version %" PRIu16 ", quality mode %" PRIu16,
+ 				          audio_format_get_tag_string(context->client_formats[i].wFormatTag),
+-				          context->clientVersion, context->qualityMode);
++				          context->client_formats[i].nSamplesPerSec, context->clientVersion, context->qualityMode);
+ 				rdpsnd_server_context_unlock(context);
+ 				if (rc != CHANNEL_RC_OK)
+ 					WLog_WARN(TAG, "SelectFormat failed with %" PRIu32, rc);

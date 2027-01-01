@@ -35,7 +35,7 @@ built for **low latency, sharp text, and dynamic multi-monitor** support.
 |---|---|
 | **Low-Latency & High-Clarity Encoding** | Default **RFX Progressive 30fps** (`ScreenCaptureKit` FPS sync, ARM64 NEON, `GFX_FRAMES_IN_FLIGHT=2`)<br>Optional VideoToolbox **H.264 hardware encoding** / **lossless Planar** |
 | **Dynamic Multi-Monitor** | Automatically creates and arranges macOS `CGVirtualDisplay` instances matching Windows `mstsc` ("Use all my monitors")<br>Per-monitor independent GFX surfaces (`MULTIMON=auto` by default) |
-| **Audio Forwarding** | 48kHz stereo audio streaming via `ScreenCaptureKit` + `RDPSND` |
+| **Audio Forwarding** | 44.1kHz stereo audio streaming via `ScreenCaptureKit` + `RDPSND` (converted from the 48kHz capture so sound does not drift behind in `mstsc`, with automatic lag correction) |
 | **Keyboard Mapping** | Keeps `Ctrl` as macOS `Control` (`Ctrl+C` terminal interrupt)<br>Swaps `Left Alt` ↔ `Command` and maps Windows `Hangul` key to macOS input-source switching |
 | **Bidirectional Clipboard** | Copy/paste for text, images, and regular files (`FileGroupDescriptorW` / `FileContents`, up to 512 MB) |
 | **Security & Always-On** | NLA (CredSSP) ID/PW authentication<br>macOS `LaunchAgent` auto-start/restart and PF firewall brute-force rate limiting |

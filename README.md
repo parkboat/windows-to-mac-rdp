@@ -35,7 +35,7 @@ Windows 기본 원격 데스크톱(`mstsc`)에서 Apple Silicon(arm64) macOS로 
 |---|---|
 | **저지연·고화질 인코딩** | 기본 **RFX Progressive 30fps** (`ScreenCaptureKit` FPS 연동, ARM64 NEON, `GFX_FRAMES_IN_FLIGHT=2`)<br>VideoToolbox **H.264 하드웨어 인코딩** / **Planar 무손실** 선택 지원 |
 | **동적 다중 모니터** | Windows `mstsc`의 "모든 모니터 사용" 레이아웃에 맞춰 macOS `CGVirtualDisplay` 자동 생성·배치<br>모니터별 독립 GFX 서피스 출력 (`MULTIMON=auto` 기본) |
-| **오디오 포워딩** | `ScreenCaptureKit` + `RDPSND` 기반 48kHz 스테레오 오디오 전송 |
+| **오디오 포워딩** | `ScreenCaptureKit` + `RDPSND` 기반 44.1kHz 스테레오 오디오 전송 (`mstsc`에서 소리가 점점 밀리지 않도록 48kHz 캡처를 변환, 지연 자동 보정) |
 | **키보드 매핑** | `Ctrl` → macOS `Control` 유지 (`Ctrl+C` 터미널 중단)<br>`왼쪽 Alt` ↔ `Command` 스왑 / Windows `한/영` 키 입력 소스 전환 |
 | **양방향 클립보드** | 텍스트, 이미지, 일반 파일 복사·붙여넣기 (`FileGroupDescriptorW` / `FileContents`, 최대 512MB) |
 | **보안 & 상시 구동** | NLA(CredSSP) ID/PW 인증<br>macOS `LaunchAgent` 자동 시작·재시작 및 PF 방화벽 브루트포스 자동 차단 |

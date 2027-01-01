@@ -1,0 +1,177 @@
+diff --git a/channels/rdpsnd/server/rdpsnd_main.c b/channels/rdpsnd/server/rdpsnd_main.c
+index c513963..451c2b3 100644
+--- a/channels/rdpsnd/server/rdpsnd_main.c
++++ b/channels/rdpsnd/server/rdpsnd_main.c
+@@ -30,6 +30,7 @@
+ #include <winpr/cast.h>
+ #include <winpr/print.h>
+ #include <winpr/stream.h>
++#include <winpr/sysinfo.h>
+ 
+ #include <freerdp/freerdp.h>
+ #include <freerdp/channels/log.h>
+@@ -835,7 +836,7 @@ static UINT rdpsnd_server_send_audio_pdu(RdpsndServerContext* context, UINT16 wT
+ 
+ 	if (context->clientVersion >= CHANNEL_VERSION_WIN_8)
+ 		return rdpsnd_server_send_wave2_pdu(context, context->selected_client_format, src, length,
+-		                                    FALSE, wTimestamp, wTimestamp);
++		                                    FALSE, wTimestamp, (UINT32)GetTickCount64());
+ 	else
+ 		return rdpsnd_server_send_wave_pdu(context, wTimestamp);
+ }
+diff --git a/server/shadow/Mac/mac_capture.m b/server/shadow/Mac/mac_capture.m
+index b28d593..896c4c6 100644
+--- a/server/shadow/Mac/mac_capture.m
++++ b/server/shadow/Mac/mac_capture.m
+@@ -125,6 +125,34 @@ static void mac_capture_log_error(const char *what, NSError *error)
+ 		free(rects);
+ }
+ 
++/* How old the sound is when it gets here: logged at first and when it changes. One stream has
++ * sound, and its queue is serial. */
++static void mac_capture_log_audio_age(CMSampleBufferRef sampleBuffer)
++{
++	static double windowMin = 0.0;
++	static double windowStart = 0.0;
++	static double logged = -1000.0;
++
++	const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
++	if (!CMTIME_IS_NUMERIC(pts))
++		return;
++
++	const double now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
++	const double age = (now - CMTimeGetSeconds(pts)) * 1000.0;
++	if ((windowStart <= 0.0) || (age < windowMin))
++		windowMin = age;
++	if (windowStart <= 0.0)
++		windowStart = now;
++	if (now - windowStart < 5.0)
++		return;
++
++	windowStart = 0.0;
++	if (fabs(windowMin - logged) < 50.0)
++		return;
++	logged = windowMin;
++	WLog_WARN(TAG, "sound: captured %.0f ms after it was played", windowMin);
++}
++
+ - (void)onAudio:(CMSampleBufferRef)sampleBuffer
+ {
+ 	const macCaptureConfig cfg = self.config;
+@@ -132,6 +160,8 @@ static void mac_capture_log_error(const char *what, NSError *error)
+ 	if (!cfg.onAudio)
+ 		return;
+ 
++	mac_capture_log_audio_age(sampleBuffer);
++
+ 	CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sampleBuffer);
+ 	const AudioStreamBasicDescription *asbd =
+ 	    format ? CMAudioFormatDescriptionGetStreamBasicDescription(format) : NULL;
+diff --git a/server/shadow/shadow_rdpsnd.c b/server/shadow/shadow_rdpsnd.c
+index cd240cf..d73da79 100644
+--- a/server/shadow/shadow_rdpsnd.c
++++ b/server/shadow/shadow_rdpsnd.c
+@@ -43,6 +43,7 @@
+ #define SOUND_LAG_MAX_MS 30000u   /* more than that is not a delay but a wrong timestamp */
+ #define SOUND_LAG_WINDOW_MS 1000u /* the smallest delay in this time counts: no single late packet */
+ #define SOUND_SILENCE_MS 500u     /* silence that is still sent, so that no sound is cut off */
++#define SOUND_RESET_MS 10000u     /* the client is made to drop its buffer at most this often */
+ #define SOUND_BLOCKS 2048u        /* blocks remembered: 40 s of 20 ms */
+ 
+ typedef struct
+@@ -61,6 +62,10 @@ typedef struct
+ 	UINT32 triedSkip;  /* and how much it left out */
+ 	UINT32 silentMs;
+ 	UINT32 lag;        /* the last delay measured */
++	UINT64 resetAt;    /* when the client was last made to drop its buffer, 0: never */
++	BOOL playing;      /* something was sent since then */
++	BOOL logged;
++	UINT32 loggedLag;
+ } ShadowSoundLag;
+ 
+ static void sound_lag_init(ShadowSoundLag* lag, UINT8 block)
+@@ -102,6 +107,19 @@ static BOOL sound_lag_wants(ShadowSoundLag* lag, const INT16* samples, size_t co
+ 	return ageMs <= SOUND_LAG_LIMIT_MS;
+ }
+ 
++/* TRUE once in a pause: the client is to drop what it still buffers. Many clients confirm a
++ * block when it arrives, not when it was played, so their delay is not known here. */
++static BOOL sound_lag_reset(ShadowSoundLag* lag, UINT64 now)
++{
++	if (!lag->playing || (lag->silentMs < SOUND_SILENCE_MS))
++		return FALSE;
++	if ((lag->resetAt > 0) && (now - lag->resetAt < SOUND_RESET_MS))
++		return FALSE;
++	lag->playing = FALSE;
++	lag->resetAt = now;
++	return TRUE;
++}
++
+ static void sound_lag_sent(ShadowSoundLag* lag, UINT8 block, UINT16 stamp, UINT64 at)
+ {
+ 	while ((UINT8)lag->sent != block)
+@@ -109,6 +127,7 @@ static void sound_lag_sent(ShadowSoundLag* lag, UINT8 block, UINT16 stamp, UINT6
+ 		lag->sent++;
+ 		lag->sentAt[lag->sent % SOUND_BLOCKS] = at;
+ 		lag->stamp[lag->sent % SOUND_BLOCKS] = stamp;
++		lag->playing = TRUE;
+ 	}
+ }
+ 
+@@ -173,7 +192,6 @@ static UINT rdpsnd_confirm_block(RdpsndServerContext* context, BYTE block, UINT1
+ 	if (!lag)
+ 		return CHANNEL_RC_OK;
+ 
+-	const UINT32 before = lag->lag;
+ 	const UINT32 limit = lag->limit;
+ 	if (!sound_lag_confirmed(lag, block, timestamp, GetTickCount64()))
+ 		return CHANNEL_RC_OK;
+@@ -183,8 +201,13 @@ static UINT rdpsnd_confirm_block(RdpsndServerContext* context, BYTE block, UINT1
+ 	if (lag->skipMs > 0)
+ 		WLog_WARN(TAG, "sound: %" PRIu32 " ms behind: leaving out %" PRIu32 " ms to catch up",
+ 		          lag->lag, lag->skipMs);
+-	else if ((before == 0) || (lag->lag > before + 100) || (lag->lag + 100 < before))
+-		WLog_WARN(TAG, "sound: %" PRIu32 " ms behind", lag->lag);
++	else if (!lag->logged || (lag->lag > lag->loggedLag + 100) ||
++	         (lag->lag + 100 < lag->loggedLag))
++		WLog_WARN(TAG, "sound: confirmed after %" PRIu32 " ms", lag->lag);
++	else
++		return CHANNEL_RC_OK;
++	lag->logged = TRUE;
++	lag->loggedLag = lag->lag;
+ 	return CHANNEL_RC_OK;
+ }
+ 
+@@ -207,7 +230,21 @@ UINT shadow_client_rdpsnd_send(rdpShadowClient* client, const SHADOW_MSG_OUT_AUD
+ 		const UINT32 ms = (UINT32)(1000ull * msg->nFrames / format->nSamplesPerSec);
+ 		if (!sound_lag_wants(lag, (const INT16*)msg->buf, 1ull * msg->nFrames * format->nChannels,
+ 		                     ms, age))
+-			return CHANNEL_RC_OK;
++		{
++			if (!sound_lag_reset(lag, now))
++				return CHANNEL_RC_OK;
++
++			/* Close ends the playback at the client, the next block starts it again. It also
++			 * forgets the format, which is still the one agreed on. */
++			const UINT16 selected = rdpsnd->selected_client_format;
++			UINT rc = rdpsnd->Close(rdpsnd);
++			if (rc == CHANNEL_RC_OK)
++				rc = rdpsnd->SelectFormat(rdpsnd, selected);
++			sound_lag_sent(lag, rdpsnd->block_no, msg->wTimestamp, now);
++			lag->playing = FALSE;
++			WLog_WARN(TAG, "sound: pause, the client was told to drop its buffer: %" PRIu32, rc);
++			return rc;
++		}
+ 	}
+ 
+ 	const UINT error = IFCALLRESULT(CHANNEL_RC_OK, rdpsnd->SendSamples, rdpsnd, msg->buf,
+@@ -228,6 +265,9 @@ static void rdpsnd_activated(RdpsndServerContext* context)
+ 			if (audio_format_compatible(&context->server_formats[j], &context->client_formats[i]))
+ 			{
+ 				const UINT rc = context->SelectFormat(context, WINPR_ASSERTING_INT_CAST(UINT16, i));
++				WLog_WARN(TAG, "sound: format %s, client version %" PRIu16 ", quality mode %" PRIu16,
++				          audio_format_get_tag_string(context->client_formats[i].wFormatTag),
++				          context->clientVersion, context->qualityMode);
+ 				rdpsnd_server_context_unlock(context);
+ 				if (rc != CHANNEL_RC_OK)
+ 					WLog_WARN(TAG, "SelectFormat failed with %" PRIu32, rc);

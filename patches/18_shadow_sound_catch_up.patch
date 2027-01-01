@@ -1,0 +1,269 @@
+diff --git a/include/freerdp/server/shadow.h b/include/freerdp/server/shadow.h
+index 777dbbd..281f9b9 100644
+--- a/include/freerdp/server/shadow.h
++++ b/include/freerdp/server/shadow.h
+@@ -196,6 +196,7 @@ extern "C"
+ 		 *  (PTR_XFLAGS_BUTTON1, PTR_XFLAGS_BUTTON2)
+ 		 *  @since version 3.36.0 */
+ 		BYTE buttonsDown;
++		void* soundLag; /** how far the sound of this client is behind, see shadow_rdpsnd.c */
+ 	};
+ 
+ 	struct rdp_shadow_server
+diff --git a/server/shadow/shadow_client.c b/server/shadow/shadow_client.c
+index 9a6eea7..4853440 100644
+--- a/server/shadow/shadow_client.c
++++ b/server/shadow/shadow_client.c
+@@ -3376,9 +3376,7 @@ static int shadow_client_subsystem_process_message(rdpShadowClient* client, wMes
+ 				{
+ 					client->rdpsnd->src_format = msg->audio_format;
+ 
+-					const UINT error =
+-					    IFCALLRESULT(CHANNEL_RC_OK, client->rdpsnd->SendSamples, client->rdpsnd,
+-					                 msg->buf, msg->nFrames, msg->wTimestamp);
++					const UINT error = shadow_client_rdpsnd_send(client, msg);
+ 					if (CHANNEL_RC_OK != error)
+ 					{
+ 						shadow_client_free_queued_message(message);
+diff --git a/server/shadow/shadow_rdpsnd.c b/server/shadow/shadow_rdpsnd.c
+index 60b3ced..cd240cf 100644
+--- a/server/shadow/shadow_rdpsnd.c
++++ b/server/shadow/shadow_rdpsnd.c
+@@ -21,6 +21,7 @@
+ #include <winpr/crt.h>
+ #include <winpr/assert.h>
+ #include <winpr/cast.h>
++#include <winpr/sysinfo.h>
+ 
+ #include <freerdp/log.h>
+ #include <freerdp/codec/dsp.h>
+@@ -32,6 +33,190 @@
+ 
+ #define TAG SERVER_TAG("shadow")
+ 
++/* --- sound lag: keep the sound close to the picture ---
++ * The client plays every sample it gets at its own pace, so whatever holds the sound back once
++ * (the network, a burst of frames) stays as a delay until the client leaves. The Wave Confirm
++ * PDUs tell how far behind it is: when it is too far, sound is left out until it has caught up.
++ * Silence is not sent at all, so the client also catches up in every pause. */
++#define SOUND_LAG_LIMIT_MS 200u   /* catch up when the client is further behind than this */
++#define SOUND_LAG_MARGIN_MS 100u  /* and get this far below the limit */
++#define SOUND_LAG_MAX_MS 30000u   /* more than that is not a delay but a wrong timestamp */
++#define SOUND_LAG_WINDOW_MS 1000u /* the smallest delay in this time counts: no single late packet */
++#define SOUND_SILENCE_MS 500u     /* silence that is still sent, so that no sound is cut off */
++#define SOUND_BLOCKS 2048u        /* blocks remembered: 40 s of 20 ms */
++
++typedef struct
++{
++	UINT64 sentAt[SOUND_BLOCKS];
++	UINT16 stamp[SOUND_BLOCKS];
++	UINT64 sent;        /* number of the last block sent; the low 8 bits are cBlockNo */
++	UINT64 confirmed;   /* number of the last block the client confirmed */
++	UINT64 measureFrom; /* older blocks were sent before the last catch-up */
++	UINT64 windowStart;
++	UINT32 windowMin;
++	BOOL windowOpen;
++	UINT32 limit;
++	UINT32 skipMs;     /* sound still to leave out */
++	UINT32 triedLag;   /* the delay before the last catch-up, 0: none to check */
++	UINT32 triedSkip;  /* and how much it left out */
++	UINT32 silentMs;
++	UINT32 lag;        /* the last delay measured */
++} ShadowSoundLag;
++
++static void sound_lag_init(ShadowSoundLag* lag, UINT8 block)
++{
++	memset(lag, 0, sizeof(*lag));
++	lag->sent = lag->confirmed = block;
++	lag->limit = SOUND_LAG_LIMIT_MS;
++}
++
++/* TRUE when this message is to be sent, FALSE to leave it out */
++static BOOL sound_lag_wants(ShadowSoundLag* lag, const INT16* samples, size_t count, UINT32 ms,
++                            UINT32 ageMs)
++{
++	BOOL silent = TRUE;
++	for (size_t x = 0; x < count; x++)
++	{
++		if ((samples[x] > 1) || (samples[x] < -1))
++		{
++			silent = FALSE;
++			break;
++		}
++	}
++
++	if (!silent)
++		lag->silentMs = 0;
++	else if (lag->silentMs < SOUND_SILENCE_MS)
++		lag->silentMs += ms;
++
++	if (lag->skipMs > 0)
++	{
++		lag->skipMs -= MIN(lag->skipMs, ms);
++		return FALSE;
++	}
++
++	if (silent && (lag->silentMs >= SOUND_SILENCE_MS))
++		return FALSE;
++
++	/* it waited here, not at the client */
++	return ageMs <= SOUND_LAG_LIMIT_MS;
++}
++
++static void sound_lag_sent(ShadowSoundLag* lag, UINT8 block, UINT16 stamp, UINT64 at)
++{
++	while ((UINT8)lag->sent != block)
++	{
++		lag->sent++;
++		lag->sentAt[lag->sent % SOUND_BLOCKS] = at;
++		lag->stamp[lag->sent % SOUND_BLOCKS] = stamp;
++	}
++}
++
++/* A block was confirmed. TRUE when a window ended and lag->lag has a new value */
++static BOOL sound_lag_confirmed(ShadowSoundLag* lag, UINT8 block, UINT16 stamp, UINT64 now)
++{
++	const UINT8 step = (UINT8)(block - (UINT8)lag->confirmed);
++	const UINT64 number = lag->confirmed + step;
++	if ((step == 0) || (number > lag->sent))
++		return FALSE;
++	lag->confirmed = number;
++
++	if ((number < lag->measureFrom) || (lag->sent - number >= SOUND_BLOCKS))
++		return FALSE;
++
++	/* Clients confirm a block when it was played, or at once with the time it will wait added
++	 * to its timestamp: the larger one is the delay */
++	const UINT64 elapsed = now - lag->sentAt[number % SOUND_BLOCKS];
++	const UINT16 told = (UINT16)(stamp - lag->stamp[number % SOUND_BLOCKS]);
++	UINT32 value = (UINT32)MIN(elapsed, SOUND_LAG_MAX_MS);
++	if (told <= SOUND_LAG_MAX_MS)
++		value = MAX(value, told);
++
++	if (!lag->windowOpen)
++	{
++		lag->windowOpen = TRUE;
++		lag->windowStart = now;
++		lag->windowMin = value;
++		return FALSE;
++	}
++	lag->windowMin = MIN(lag->windowMin, value);
++	if (now - lag->windowStart < SOUND_LAG_WINDOW_MS)
++		return FALSE;
++
++	lag->windowOpen = FALSE;
++	lag->lag = lag->windowMin;
++
++	/* Leaving sound out did not help: this client always buffers that much. Accept it, or the
++	 * sound would be cut again and again for nothing */
++	if ((lag->triedLag > 0) && (lag->lag + lag->triedSkip / 2 > lag->triedLag))
++		lag->limit = lag->lag + SOUND_LAG_LIMIT_MS;
++	lag->triedLag = 0;
++
++	if (lag->lag > lag->limit)
++	{
++		lag->skipMs = lag->lag - (lag->limit - SOUND_LAG_MARGIN_MS);
++		lag->triedLag = lag->lag;
++		lag->triedSkip = lag->skipMs;
++		lag->measureFrom = lag->sent + 1;
++	}
++	return TRUE;
++}
++/* --- end of sound lag --- */
++
++/* called with the rdpsnd lock held */
++static UINT rdpsnd_confirm_block(RdpsndServerContext* context, BYTE block, UINT16 timestamp)
++{
++	WINPR_ASSERT(context);
++	rdpShadowClient* client = context->data;
++	WINPR_ASSERT(client);
++	ShadowSoundLag* lag = client->soundLag;
++	if (!lag)
++		return CHANNEL_RC_OK;
++
++	const UINT32 before = lag->lag;
++	const UINT32 limit = lag->limit;
++	if (!sound_lag_confirmed(lag, block, timestamp, GetTickCount64()))
++		return CHANNEL_RC_OK;
++
++	if (lag->limit != limit)
++		WLog_WARN(TAG, "sound: the client always buffers %" PRIu32 " ms: accepted", lag->lag);
++	if (lag->skipMs > 0)
++		WLog_WARN(TAG, "sound: %" PRIu32 " ms behind: leaving out %" PRIu32 " ms to catch up",
++		          lag->lag, lag->skipMs);
++	else if ((before == 0) || (lag->lag > before + 100) || (lag->lag + 100 < before))
++		WLog_WARN(TAG, "sound: %" PRIu32 " ms behind", lag->lag);
++	return CHANNEL_RC_OK;
++}
++
++UINT shadow_client_rdpsnd_send(rdpShadowClient* client, const SHADOW_MSG_OUT_AUDIO_OUT_SAMPLES* msg)
++{
++	WINPR_ASSERT(client);
++	WINPR_ASSERT(msg);
++	RdpsndServerContext* rdpsnd = client->rdpsnd;
++	ShadowSoundLag* lag = client->soundLag;
++	WINPR_ASSERT(rdpsnd);
++
++	const AUDIO_FORMAT* format = msg->audio_format;
++	const BOOL track = lag && format && (format->wFormatTag == WAVE_FORMAT_PCM) &&
++	                   (format->wBitsPerSample == 16) && (format->nSamplesPerSec > 0);
++	const UINT64 now = GetTickCount64();
++	const UINT16 age = (UINT16)((UINT16)now - msg->wTimestamp);
++
++	if (track)
++	{
++		const UINT32 ms = (UINT32)(1000ull * msg->nFrames / format->nSamplesPerSec);
++		if (!sound_lag_wants(lag, (const INT16*)msg->buf, 1ull * msg->nFrames * format->nChannels,
++		                     ms, age))
++			return CHANNEL_RC_OK;
++	}
++
++	const UINT error = IFCALLRESULT(CHANNEL_RC_OK, rdpsnd->SendSamples, rdpsnd, msg->buf,
++	                                msg->nFrames, msg->wTimestamp);
++	if (track)
++		sound_lag_sent(lag, rdpsnd->block_no, msg->wTimestamp, now - age);
++	return error;
++}
++
+ static void rdpsnd_activated(RdpsndServerContext* context)
+ {
+ 	WINPR_ASSERT(context);
+@@ -94,6 +279,15 @@ int shadow_client_rdpsnd_init(rdpShadowClient* client)
+ 
+ 	rdpsnd->Activated = rdpsnd_activated;
+ 
++	/* without it the sound still plays, it only does not catch up */
++	ShadowSoundLag* lag = calloc(1, sizeof(ShadowSoundLag));
++	if (lag)
++		sound_lag_init(lag, rdpsnd->block_no);
++	client->soundLag = lag;
++	rdpsnd->ConfirmBlock = rdpsnd_confirm_block;
++	/* one block for each message of 20 ms, instead of 50 ms collected first */
++	rdpsnd->latency = 20;
++
+ 	const UINT error = rdpsnd->Initialize(rdpsnd, TRUE);
+ 	if (error != CHANNEL_RC_OK)
+ 		return -1;
+@@ -109,4 +303,6 @@ void shadow_client_rdpsnd_uninit(rdpShadowClient* client)
+ 		rdpsnd_server_context_free(client->rdpsnd);
+ 		client->rdpsnd = nullptr;
+ 	}
++	free(client->soundLag);
++	client->soundLag = nullptr;
+ }
+diff --git a/server/shadow/shadow_rdpsnd.h b/server/shadow/shadow_rdpsnd.h
+index 2356387..9a8fab5 100644
+--- a/server/shadow/shadow_rdpsnd.h
++++ b/server/shadow/shadow_rdpsnd.h
+@@ -32,6 +32,11 @@ extern "C"
+ 	WINPR_ATTR_NODISCARD int shadow_client_rdpsnd_init(rdpShadowClient* client);
+ 	void shadow_client_rdpsnd_uninit(rdpShadowClient* client);
+ 
++	/* Sends the samples unless they are silence or the client is too far behind.
++	 * Called with the rdpsnd lock held. */
++	WINPR_ATTR_NODISCARD UINT
++	shadow_client_rdpsnd_send(rdpShadowClient* client, const SHADOW_MSG_OUT_AUDIO_OUT_SAMPLES* msg);
++
+ #ifdef __cplusplus
+ }
+ #endif
