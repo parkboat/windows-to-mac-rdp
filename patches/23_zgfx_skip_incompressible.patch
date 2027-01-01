@@ -1,0 +1,60 @@
+diff --git a/libfreerdp/codec/zgfx.c b/libfreerdp/codec/zgfx.c
+index 06a326e..14bf14a 100644
+--- a/libfreerdp/codec/zgfx.c
++++ b/libfreerdp/codec/zgfx.c
+@@ -72,6 +72,10 @@ struct S_ZGFX_CONTEXT
+ 	UINT32 HistoryFilled;
+ 	UINT64 HistoryPosition;
+ 
++	/* large segments to send as they are, see zgfx_compress_segment */
++	UINT32 SkipRemaining;
++	UINT32 SkipRun;
++
+ 	UINT64* MatchTable;
+ 	UINT8* MatchTableCursor;
+ 	UINT8 LiteralTokenLength[256];
+@@ -1051,6 +1055,12 @@ fail:
+ 	return FALSE;
+ }
+ 
++/* Data that is compressed already, like RemoteFX tiles, hardly gets smaller here, but takes as long
++ * as any other. After a large segment that saved less than 1/16, the next ones are sent as they are:
++ * 1, then 3, 7, 15 and at most 31, until one is worth it again. */
++#define ZGFX_SKIP_MIN_SIZE 4096u
++#define ZGFX_SKIP_MAX_RUN 31u
++
+ static BOOL zgfx_compress_segment(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, wStream* WINPR_RESTRICT s,
+                                   const BYTE* WINPR_RESTRICT pSrcData, UINT32 SrcSize,
+                                   UINT32* WINPR_RESTRICT pFlags)
+@@ -1060,8 +1070,21 @@ static BOOL zgfx_compress_segment(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, wStream* WI
+ 	BOOL useCompressed = FALSE;
+ 	UINT32 flags = ZGFX_PACKET_COMPR_TYPE_RDP8;
+ 
+-	if (zgfx_compress_encode_segment(zgfx, pSrcData, SrcSize, &compressed, &compressedSize))
++	const BOOL large = SrcSize >= ZGFX_SKIP_MIN_SIZE;
++	if (large && (zgfx->SkipRemaining > 0))
++		zgfx->SkipRemaining--;
++	else if (zgfx_compress_encode_segment(zgfx, pSrcData, SrcSize, &compressed, &compressedSize))
++	{
+ 		useCompressed = (compressedSize < SrcSize);
++		if (large)
++		{
++			if (compressedSize > SrcSize - SrcSize / 16)
++				zgfx->SkipRun = MIN(zgfx->SkipRun * 2 + 1, ZGFX_SKIP_MAX_RUN);
++			else
++				zgfx->SkipRun = 0;
++			zgfx->SkipRemaining = zgfx->SkipRun;
++		}
++	}
+ 
+ 	/* An empty input cannot be represented by a zero-length uncompressed
+ 	 * payload: the compressed representation carries just the bit-count byte. */
+@@ -1215,6 +1238,8 @@ void zgfx_context_reset(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, WINPR_ATTR_UNUSED BOO
+ 	zgfx->HistoryIndex = 0;
+ 	zgfx->HistoryFilled = 0;
+ 	zgfx->HistoryPosition = 0;
++	zgfx->SkipRemaining = 0;
++	zgfx->SkipRun = 0;
+ 
+ 	if (zgfx->MatchTable)
+ 		ZeroMemory(zgfx->MatchTable, ZGFX_MATCH_TABLE_SLOTS * sizeof(UINT64));

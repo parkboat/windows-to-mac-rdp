@@ -1,0 +1,218 @@
+diff --git a/libfreerdp/codec/neon/rfx_neon.c b/libfreerdp/codec/neon/rfx_neon.c
+index 50a8bd5..d41ed30 100644
+--- a/libfreerdp/codec/neon/rfx_neon.c
++++ b/libfreerdp/codec/neon/rfx_neon.c
+@@ -537,6 +537,138 @@ static void rfx_dwt_2d_extrapolate_decode_neon(INT16* buffer, INT16* temp)
+ }
+ #endif // NEON_INTRINSICS_ENABLED
+ 
++#if defined(NEON_INTRINSICS_ENABLED)
++/* The encoder. Every result is the same as the one of the generic code: the halving and rounding
++ * instructions work on the full sum, so nothing overflows in between. */
++
++/* H = (odd - (even + next even) / 2) / 2 */
++static inline int16x8_t rfx_dwt_high_NEON(int16x8_t even, int16x8_t odd, int16x8_t next)
++{
++	return vhsubq_s16(odd, vhaddq_s16(even, next));
++}
++
++/* L = even + (previous H + H) / 2 */
++static inline int16x8_t rfx_dwt_low_NEON(int16x8_t even, int16x8_t prev, int16x8_t high)
++{
++	return vaddq_s16(even, vhaddq_s16(prev, high));
++}
++
++static inline void rfx_dwt_2d_encode_horiz_NEON(const INT16* WINPR_RESTRICT src,
++                                                INT16* WINPR_RESTRICT low,
++                                                INT16* WINPR_RESTRICT high, size_t subband_width)
++{
++	int16x8x2_t cur = vld2q_s16(src);
++	int16x8_t prev = vdupq_n_s16(0);
++
++	for (size_t n = 0; n < subband_width; n += 8)
++	{
++		int16x8x2_t following = cur;
++		int16x8_t next;
++		if (n + 8 < subband_width)
++		{
++			following = vld2q_s16(&src[2 * (n + 8)]);
++			next = vextq_s16(cur.val[0], following.val[0], 1);
++		}
++		else /* the last one has no next: it is used twice */
++			next = vextq_s16(cur.val[0], vdupq_laneq_s16(cur.val[0], 7), 1);
++
++		const int16x8_t h = rfx_dwt_high_NEON(cur.val[0], cur.val[1], next);
++		if (n == 0) /* the first one has no previous: (h + h) / 2 is h */
++			prev = vdupq_laneq_s16(h, 0);
++		vst1q_s16(&high[n], h);
++		vst1q_s16(&low[n], rfx_dwt_low_NEON(cur.val[0], vextq_s16(prev, h, 7), h));
++		prev = h;
++		cur = following;
++	}
++}
++
++static inline void rfx_dwt_2d_encode_block_NEON(INT16* WINPR_RESTRICT buffer,
++                                                INT16* WINPR_RESTRICT dwt, size_t subband_width)
++{
++	const size_t total_width = subband_width * 2;
++	const size_t band = subband_width * subband_width;
++
++	/* vertical: L in the upper half of dwt, H in the lower one */
++	for (size_t n = 0; n < subband_width; n++)
++	{
++		const INT16* even = &buffer[2 * n * total_width];
++		const INT16* odd = even + total_width;
++		const INT16* next = (n + 1 < subband_width) ? odd + total_width : even;
++		INT16* l = &dwt[n * total_width];
++		INT16* h = l + subband_width * total_width;
++		const INT16* prev = (n > 0) ? h - total_width : h;
++
++		for (size_t x = 0; x < total_width; x += 8)
++		{
++			const int16x8_t e = vld1q_s16(&even[x]);
++			const int16x8_t high = rfx_dwt_high_NEON(e, vld1q_s16(&odd[x]), vld1q_s16(&next[x]));
++			vst1q_s16(&h[x], high);
++			vst1q_s16(&l[x], rfx_dwt_low_NEON(e, vld1q_s16(&prev[x]), high));
++		}
++	}
++
++	/* horizontal: HL(0), LH(1), HH(2), LL(3) */
++	for (size_t y = 0; y < subband_width; y++)
++	{
++		const size_t row = y * subband_width;
++		const INT16* l = &dwt[y * total_width];
++		const INT16* h = l + subband_width * total_width;
++		rfx_dwt_2d_encode_horiz_NEON(l, &buffer[3 * band + row], &buffer[row], subband_width);
++		rfx_dwt_2d_encode_horiz_NEON(h, &buffer[band + row], &buffer[2 * band + row],
++		                             subband_width);
++	}
++}
++
++static void rfx_dwt_2d_encode_NEON(INT16* WINPR_RESTRICT buffer, INT16* WINPR_RESTRICT dwt_buffer)
++{
++	WINPR_ASSERT(buffer);
++	WINPR_ASSERT(dwt_buffer);
++
++	rfx_dwt_2d_encode_block_NEON(&buffer[0], dwt_buffer, 32);
++	rfx_dwt_2d_encode_block_NEON(&buffer[3072], dwt_buffer, 16);
++	rfx_dwt_2d_encode_block_NEON(&buffer[3840], dwt_buffer, 8);
++}
++
++/* Both roundings of the generic code, one after the other, in one go over the buffer */
++static inline void rfx_quantization_encode_block_NEON(INT16* buffer, size_t size, UINT32 quant)
++{
++	const int16x8_t factor = vdupq_n_s16((int16_t)(6 - (int32_t)quant));
++	for (size_t x = 0; x < size; x += 8)
++	{
++		const int16x8_t val = vrshlq_s16(vld1q_s16(&buffer[x]), factor);
++		vst1q_s16(&buffer[x], vrshrq_n_s16(val, 5));
++	}
++}
++
++WINPR_ATTR_NODISCARD
++static BOOL rfx_quantization_encode_NEON(INT16* WINPR_RESTRICT buffer,
++                                         const UINT32* WINPR_RESTRICT quantVals, size_t nrQuantVals)
++{
++	WINPR_ASSERT(buffer);
++	WINPR_ASSERT(quantVals);
++	WINPR_ASSERT(nrQuantVals == NR_QUANT_VALUES);
++
++	for (size_t x = 0; x < nrQuantVals; x++)
++	{
++		/* 4 bit values */
++		if ((quantVals[x] < 6) || (quantVals[x] > 15))
++			return FALSE;
++	}
++
++	rfx_quantization_encode_block_NEON(&buffer[0], 1024, quantVals[8]);    /* HL1 */
++	rfx_quantization_encode_block_NEON(&buffer[1024], 1024, quantVals[7]); /* LH1 */
++	rfx_quantization_encode_block_NEON(&buffer[2048], 1024, quantVals[9]); /* HH1 */
++	rfx_quantization_encode_block_NEON(&buffer[3072], 256, quantVals[5]);  /* HL2 */
++	rfx_quantization_encode_block_NEON(&buffer[3328], 256, quantVals[4]);  /* LH2 */
++	rfx_quantization_encode_block_NEON(&buffer[3584], 256, quantVals[6]);  /* HH2 */
++	rfx_quantization_encode_block_NEON(&buffer[3840], 64, quantVals[2]);   /* HL3 */
++	rfx_quantization_encode_block_NEON(&buffer[3904], 64, quantVals[1]);   /* LH3 */
++	rfx_quantization_encode_block_NEON(&buffer[3968], 64, quantVals[3]);   /* HH3 */
++	rfx_quantization_encode_block_NEON(&buffer[4032], 64, quantVals[0]);   /* LL3 */
++	return TRUE;
++}
++#endif
++
+ void rfx_init_neon_int(RFX_CONTEXT* WINPR_RESTRICT context)
+ {
+ #if defined(NEON_INTRINSICS_ENABLED)
+@@ -545,6 +677,8 @@ void rfx_init_neon_int(RFX_CONTEXT* WINPR_RESTRICT context)
+ 	PROFILER_RENAME(context->priv->prof_rfx_quantization_decode, "rfx_quantization_decode_NEON")
+ 	PROFILER_RENAME(context->priv->prof_rfx_dwt_2d_decode, "rfx_dwt_2d_decode_NEON")
+ 	context->quantization_decode = rfx_quantization_decode_NEON;
++	context->quantization_encode = rfx_quantization_encode_NEON;
++	context->dwt_2d_encode = rfx_dwt_2d_encode_NEON;
+ 	context->dwt_2d_decode = rfx_dwt_2d_decode_NEON;
+ 	context->dwt_2d_extrapolate_decode = rfx_dwt_2d_extrapolate_decode_neon;
+ #else
+diff --git a/libfreerdp/primitives/neon/prim_colors_neon.c b/libfreerdp/primitives/neon/prim_colors_neon.c
+index 72015a9..42c0b49 100644
+--- a/libfreerdp/primitives/neon/prim_colors_neon.c
++++ b/libfreerdp/primitives/neon/prim_colors_neon.c
+@@ -262,6 +262,53 @@ neon_RGBToRGB_16s8u_P3AC4R(const INT16* WINPR_RESTRICT pSrc[3], /* 16-bit R,G, a
+ #endif /* NEON_INTRINSICS_ENABLED */
+ 
+ /* ------------------------------------------------------------------------- */
++#if defined(NEON_INTRINSICS_ENABLED)
++/* (r * fr + g * fg + b * fb) >> 10 */
++static inline int16x8_t neon_weigh(int16x8_t r, int16x8_t g, int16x8_t b, int16_t fr, int16_t fg,
++                                   int16_t fb)
++{
++	int32x4_t lo = vmull_n_s16(vget_low_s16(r), fr);
++	int32x4_t hi = vmull_n_s16(vget_high_s16(r), fr);
++	lo = vmlal_n_s16(lo, vget_low_s16(g), fg);
++	hi = vmlal_n_s16(hi, vget_high_s16(g), fg);
++	lo = vmlal_n_s16(lo, vget_low_s16(b), fb);
++	hi = vmlal_n_s16(hi, vget_high_s16(b), fb);
++	return vcombine_s16(vqshrn_n_s32(lo, 10), vqshrn_n_s32(hi, 10));
++}
++
++/* the same numbers as general_RGBToYCbCr_16s16s_P3P3, see there for the factors */
++WINPR_ATTR_NODISCARD
++static pstatus_t neon_RGBToYCbCr_16s16s_P3P3(const INT16* WINPR_RESTRICT pSrc[3], INT32 srcStep,
++                                             INT16* WINPR_RESTRICT pDst[3], INT32 dstStep,
++                                             const prim_size_t* WINPR_RESTRICT roi)
++{
++	if (((roi->width % 8) != 0) || (srcStep != dstStep) || (srcStep < 0) ||
++	    ((srcStep % (INT32)sizeof(INT16)) != 0))
++		return generic->RGBToYCbCr_16s16s_P3P3(pSrc, srcStep, pDst, dstStep, roi);
++
++	const size_t step = (size_t)srcStep / sizeof(INT16);
++	const int16x8_t min = vdupq_n_s16(-4096);
++	const int16x8_t max = vdupq_n_s16(4095);
++
++	for (size_t y = 0; y < roi->height; y++)
++	{
++		for (size_t x = y * step; x < y * step + roi->width; x += 8)
++		{
++			const int16x8_t r = vld1q_s16(&pSrc[0][x]);
++			const int16x8_t g = vld1q_s16(&pSrc[1][x]);
++			const int16x8_t b = vld1q_s16(&pSrc[2][x]);
++			const int16x8_t cy = vqaddq_s16(neon_weigh(r, g, b, 9798, 19235, 3735), min);
++			const int16x8_t cb = neon_weigh(r, g, b, -5535, -10868, 16403);
++			const int16x8_t cr = neon_weigh(r, g, b, 16377, -13714, -2663);
++			vst1q_s16(&pDst[0][x], vminq_s16(vmaxq_s16(cy, min), max));
++			vst1q_s16(&pDst[1][x], vminq_s16(vmaxq_s16(cb, min), max));
++			vst1q_s16(&pDst[2][x], vminq_s16(vmaxq_s16(cr, min), max));
++		}
++	}
++	return PRIMITIVES_SUCCESS;
++}
++#endif
++
+ void primitives_init_colors_neon_int(primitives_t* WINPR_RESTRICT prims)
+ {
+ #if defined(NEON_INTRINSICS_ENABLED)
+@@ -269,6 +316,7 @@ void primitives_init_colors_neon_int(primitives_t* WINPR_RESTRICT prims)
+ 
+ 	WLog_VRB(PRIM_TAG, "NEON optimizations");
+ 	prims->RGBToRGB_16s8u_P3AC4R = neon_RGBToRGB_16s8u_P3AC4R;
++	prims->RGBToYCbCr_16s16s_P3P3 = neon_RGBToYCbCr_16s16s_P3P3;
+ 	prims->yCbCrToRGB_16s8u_P3AC4R = neon_yCbCrToRGB_16s8u_P3AC4R;
+ #else
+ 	WLog_VRB(PRIM_TAG, "undefined WITH_SIMD or neon intrinsics not available");
