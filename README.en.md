@@ -107,6 +107,18 @@ Measured on an Apple M4 Mac mini (10-core CPU / 16 GB RAM, `1920x1080` single di
 
 > `top MEM` approximates private process memory excluding shared frameworks, while `RSS` includes shared macOS libraries (`ScreenCaptureKit`, `OpenSSL`, etc.) mapped into physical RAM.
 
+### 3) NEON-Accelerated RFX Encoding
+
+CPU time to encode one `1920x1080` frame with RFX. The output is bit-identical to the previous encoder.
+
+| Screen | Before | After | Reduction |
+|---|---|---|---|
+| **Desktop screenshot** | `28.6 ms` | `15.6 ms` | `46%` |
+| **Text-heavy screen** | `32.7 ms` | `20.2 ms` | `38%` |
+| **Random noise (worst case)** | `94.6 ms` | `81.4 ms` | `14%` |
+
+> These numbers cover the encoding step only, not the CPU usage of the whole server. The RFX figures in 1) and 2) were measured before this optimization.
+
 ---
 
 ## Configuration (`config/local.conf`)
